@@ -42,9 +42,14 @@ try:
 except ModuleNotFoundError as exc:
     if exc.name != "config":
         raise
-    # Public distribution ships only a safe template. Copy it to config.py
-    # before configuring a real account; config.py is intentionally gitignored.
-    import config_example as USER_CONFIG
+    # Load the dotted example filename without importing a private config file.
+    import importlib.util
+    template_path = PROJECT_DIR / "config.example.py"
+    spec = importlib.util.spec_from_file_location("config_example", template_path)
+    if spec is None or spec.loader is None:
+        raise SystemExit("缺少 config.example.py；请从公开模板创建本地 config.py。")
+    USER_CONFIG = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(USER_CONFIG)
 
 HOME = Path.home()
 MANAGER_CONFIG = HOME / "Library/Application Support/asmrmanager/config.toml"
