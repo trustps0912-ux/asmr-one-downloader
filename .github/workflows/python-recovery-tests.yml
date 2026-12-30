@@ -1,0 +1,23 @@
+name: Python recovery safety tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile main program
+        run: python -m py_compile asmr_marked.py
+      - name: Run recovery safety tests
+        run: python -m unittest discover -s tests -v
