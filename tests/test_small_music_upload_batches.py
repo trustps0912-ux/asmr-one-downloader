@@ -176,6 +176,7 @@ class SmallMusicUploadBatchTests(unittest.TestCase):
             subprocess.CompletedProcess(["pgrep"], 1, "", ""),
             subprocess.CompletedProcess(["open"], 0, "", ""),
             subprocess.CompletedProcess(["pgrep"], 0, "456\n", ""),
+            subprocess.CompletedProcess(["osascript"], 0, "Library\t128\n", ""),
         ]
         with (
             patch.object(app.subprocess, "run", side_effect=results) as run,
@@ -189,9 +190,57 @@ class SmallMusicUploadBatchTests(unittest.TestCase):
             ["/usr/bin/osascript", "-e", 'tell application "Music" to quit'],
             commands,
         )
-        self.assertIn(["/usr/bin/open", "-a", "Music"], commands)
+        self.assertIn(["/usr/bin/open", "-g", "-j", "-a", "Music"], commands)
+        self.assertIn(
+            ["/usr/bin/osascript", "-e", app.MUSIC_APP_READINESS_APPLESCRIPT],
+            commands,
+        )
         self.assertFalse(any(command[0].endswith("/kill") for command in commands))
         self.assertFalse(any("killall" in command for command in commands))
+
+    def test_music_readiness_retries_until_library_responds(self):
+        results = [
+            subprocess.CompletedProcess(["pgrep"], 0, "123\n", ""),
+            subprocess.CompletedProcess(["pgrep"], 0, "123\n", ""),
+            subprocess.CompletedProcess(["osascript"], 1, "", "Music is still initializing"),
+            subprocess.CompletedProcess(["pgrep"], 0, "123\n", ""),
+            subprocess.CompletedProcess(["osascript"], 0, "Library\t42\n", ""),
+        ]
+        with (
+            patch.object(app.subprocess, "run", side_effect=results) as run,
+            patch.object(app.time, "sleep"),
+        ):
+            app.ensure_apple_music_running()
+
+        readiness_calls = [
+            entry.args[0]
+            for entry in run.call_args_list
+            if entry.args[0][:2] == ["/usr/bin/osascript", "-e"]
+        ]
+        self.assertEqual(len(readiness_calls), 2)
+        self.assertEqual(
+            readiness_calls[-1],
+            ["/usr/bin/osascript", "-e", app.MUSIC_APP_READINESS_APPLESCRIPT],
+        )
+
+    def test_music_not_ready_blocks_import_and_preserves_audio(self):
+        path = self.make_file("not-ready.m4a", 5)
+        state = {"works": {}, "music_files": {}}
+        with (
+            patch.object(
+                app,
+                "ensure_apple_music_running",
+                side_effect=RuntimeError("Apple Music 未进入就绪状态"),
+            ),
+            patch.object(app, "import_files_into_music") as import_files,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "未进入就绪状态"):
+                app.import_and_release_upload_batches(
+                    [path], state["music_files"], state, "asmrone"
+                )
+
+        import_files.assert_not_called()
+        self.assertTrue(path.is_file())
 
     def test_unconfirmed_batch_stops_before_importing_next_batch(self):
         files = [self.make_file(f"{index:02}.m4a", 5) for index in range(3)]
