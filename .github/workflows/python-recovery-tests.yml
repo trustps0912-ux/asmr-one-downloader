@@ -19,6 +19,8 @@ jobs:
           python-version: "3.12"
       - name: Install Python dependencies
         run: python -m pip install -r requirements.txt
+      - name: Create test-only local configuration
+        run: cp config.example.py config.py
       - name: Compile main program
         run: python -m py_compile asmr_marked.py
       - name: Run unit and recovery tests
