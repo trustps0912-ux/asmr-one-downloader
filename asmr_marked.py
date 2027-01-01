@@ -105,10 +105,16 @@ UPLOAD_BATCH_MAX_TRACKS = max(1, int(getattr(USER_CONFIG, "APPLE_MUSIC_UPLOAD_BA
 UPLOAD_BATCH_MAX_BYTES = max(
     1, int(float(getattr(USER_CONFIG, "APPLE_MUSIC_UPLOAD_BATCH_MAX_GB", 2)) * 1_000_000_000)
 )
-MUSIC_APP_QUIT_TIMEOUT_SECONDS = 90
+# Quit requests are monitored so the cloud-upload confirmation can be safely dismissed.
+MUSIC_APP_QUIT_TIMEOUT_SECONDS = 30
+MUSIC_APP_UI_SCRIPT_TIMEOUT_SECONDS = 10
+MUSIC_CLOUD_UPLOAD_QUIT_RETRY_DELAY_SECONDS = max(UPLOAD_POLL_SECONDS, 120)
 MUSIC_APP_START_TIMEOUT_SECONDS = 60
+MUSIC_APP_START_RETRY_ATTEMPTS = 5
 MUSIC_APP_READY_POLL_SECONDS = 2
 MUSIC_APP_READY_PROBE_TIMEOUT_SECONDS = 10
+MUSIC_STATUS_QUERY_RECOVERY_ATTEMPTS = 5
+MUSIC_STATUS_QUERY_RECOVERY_DELAY_SECONDS = 2
 APPLE_MUSIC_ERROR_RETRY_ATTEMPTS = 3
 UPLOAD_STATUS_STALL_TIMEOUT_SECONDS = 60 * 60
 APPLE_SYNC_ERROR_GRACE_MINUTES = max(1.0, float(getattr(USER_CONFIG, "APPLE_SYNC_ERROR_GRACE_MINUTES", 15)))
@@ -264,6 +270,18 @@ class DiskSpaceExhausted(RuntimeError):
 
 class DiskSpaceReserveReached(RuntimeError):
     """A storage quota/reserve was reached; stop downloads without deleting files."""
+
+
+class SharedTrackCheckFailed(RuntimeError):
+    """A safe shared-track duplicate check could not be completed."""
+
+
+class SharedTrackDuplicateDetected(RuntimeError):
+    """A cloud-only shared track already represents the same local audio."""
+
+    def __init__(self, message: str, matches: list[dict[str, Any]] | None = None):
+        super().__init__(message)
+        self.matches = matches or []
 
 
 class WorkSkippedForRun(Exception):
@@ -4391,30 +4409,6 @@ def download_and_verify_single_track(
     )
 
 
-def import_and_release_one_track(
-    path: Path,
-    manifest: dict[str, Any],
-    state: dict[str, Any],
-    asmrone: str,
-) -> bool:
-    """Import exactly one Apple Music track and wait for its cloud confirmation/release."""
-    ensure_apple_music_running()
-    try:
-        import_files_into_music([path], manifest, state)
-        wait_until_uploaded_and_release(state, asmrone)
-        current_manifest = music_manifest(state)
-        confirmed = batch_track_confirmed_and_released(path, current_manifest)
-        if not confirmed:
-            logging.error(
-                "当前单首音轨尚未同时确认 Uploaded/Matched 并释放本地文件；"
-                "保留本曲、Music 回执和 Marked，不开始下一首：%s",
-                path,
-            )
-        return confirmed
-    finally:
-        restart_apple_music_after_batch()
-
-
 def ensure_trackwise_recover_manifest(
     asmr: str,
     source_ref: str,
@@ -4457,7 +4451,7 @@ def process_trackwise_work(
     username: str,
     api_base: str,
 ) -> bool:
-    """Process a Marked work one audio track at a time, releasing each before the next."""
+    """Download/prepare tracks individually, then upload them in bounded Music batches."""
     work_id = get_work_id(work_item)
     rec = get_phase(state, work_id)
     phase = str(rec.get("phase", "new"))
@@ -4544,6 +4538,60 @@ def process_trackwise_work(
         if not isinstance(track_records, dict):
             fail(f"作品 {source_ref} 的逐首进度记录结构异常。")
         manifest = music_manifest(state)
+        pending_uploads: dict[str, tuple[int, dict[str, Any], str, Path]] = {}
+
+        def flush_pending_uploads() -> bool:
+            nonlocal manifest
+            if not pending_uploads:
+                return True
+
+            pending = list(pending_uploads.values())
+            pending_files = [entry[3] for entry in pending]
+            _batch_count, batch_confirmed = import_and_release_upload_batches(
+                pending_files,
+                manifest,
+                state,
+                asmrone,
+                max_tracks=UPLOAD_BATCH_MAX_TRACKS,
+                max_bytes=UPLOAD_BATCH_MAX_BYTES,
+            )
+            manifest = music_manifest(state)
+
+            completed: list[tuple[int, dict[str, Any], str, Path]] = []
+            for entry in pending:
+                _index, _track, relative, final_path = entry
+                if batch_track_confirmed_and_released(final_path, manifest):
+                    completed.append(entry)
+
+            for index, track, relative, final_path in completed:
+                row = track_records.setdefault(relative, {})
+                row.pop("ready_for_upload", None)
+                row.pop("ready_for_upload_at", None)
+                row["completed"] = True
+                row["completed_at"] = int(time.time())
+                row["music_manifest_path"] = str(final_path.resolve(strict=False))
+                pending_uploads.pop(relative, None)
+
+            if completed:
+                save_state(state)
+                logging.info(
+                    "作品 %s 的 Apple Music 上传批次已确认并释放：%s/%s 首。",
+                    source_ref, len(completed), len(pending),
+                )
+
+            if not batch_confirmed or pending_uploads:
+                unresolved = [
+                    Path(value[3]).name for value in pending_uploads.values()
+                ]
+                logging.error(
+                    "作品 %s 的 Apple Music 上传批次尚未全部确认并释放；"
+                    "保留未完成音轨和进度，暂停本作品：%s",
+                    source_ref, unresolved,
+                )
+                return False
+
+            pending_uploads.clear()
+            return True
 
         while True:
             unfinished: list[tuple[int, dict[str, Any], str, str, Path, Path, Path]] = []
@@ -4566,10 +4614,24 @@ def process_trackwise_work(
                 if row.get("completed"):
                     continue
                 if batch_track_confirmed_and_released(final_path, manifest):
+                    row.pop("ready_for_upload", None)
+                    row.pop("ready_for_upload_at", None)
                     row["completed"] = True
                     row["completed_at"] = int(time.time())
                     row["music_manifest_path"] = str(final_path.resolve(strict=False))
+                    pending_uploads.pop(relative, None)
                     save_state(state)
+                    continue
+
+                if row.get("ready_for_upload"):
+                    if not final_path.is_file() or final_path.is_symlink():
+                        fail(
+                            f"{source_ref} 已登记待批量上传的音轨不存在或不安全；"
+                            f"保留状态，不重新下载或覆盖：{final_path}"
+                        )
+                    pending_uploads[relative] = (
+                        index, track, relative, final_path,
+                    )
                     continue
 
                 task_rows = aria2_tasks_for_paths(rpc, [source_path]).get(
@@ -4596,7 +4658,21 @@ def process_trackwise_work(
                     already_present.append(entry)
 
             if not unfinished:
+                if pending_uploads and not flush_pending_uploads():
+                    return False
                 break
+
+            pending_bytes = sum(
+                entry[3].stat().st_size for entry in pending_uploads.values()
+                if entry[3].is_file()
+            )
+            if pending_uploads and (
+                len(pending_uploads) >= UPLOAD_BATCH_MAX_TRACKS
+                or pending_bytes >= UPLOAD_BATCH_MAX_BYTES
+            ):
+                if not flush_pending_uploads():
+                    return False
+                continue
 
             # Drain files already present in old/partially processed staging first.
             # Only when none remain may the automation start another network transfer.
@@ -4613,15 +4689,28 @@ def process_trackwise_work(
                 if should_pause_next_track_start(
                     staged_bytes, free_bytes, shared_bytes
                 ):
-                    raise TrackwiseBackpressureReached(
-                        f"{source_ref} 的下一首音轨尚未开始，但容量背压已触发："
-                        f"暂存={staged_bytes / 1_000_000_000:.3f}/"
-                        f"{STAGING_LIMIT_BYTES / 1_000_000_000:.3f} GB，"
-                        f"共享占用={shared_bytes / 1_000_000_000:.3f}/"
-                        f"{LIMIT_BYTES / 1_000_000_000:.3f} GB，"
-                        f"物理可用={free_bytes / 1_000_000_000:.3f} GB。"
-                        "已有暂存音轨已处理完；先上传释放，再开始下一首。"
+                    # Complete the already-prepared partial batch before enforcing
+                    # backpressure. This frees confirmed local audio while preserving
+                    # the per-track download/hash/convert gate.
+                    if pending_uploads and not flush_pending_uploads():
+                        return False
+                    if pending_uploads:
+                        continue
+                    staged_bytes, free_bytes, shared_bytes = storage_pressure_snapshot(
+                        STAGING_EXPECTED
                     )
+                    if should_pause_next_track_start(
+                        staged_bytes, free_bytes, shared_bytes
+                    ):
+                        raise TrackwiseBackpressureReached(
+                            f"{source_ref} 的下一首音轨尚未开始，但容量背压已触发："
+                            f"暂存={staged_bytes / 1_000_000_000:.3f}/"
+                            f"{STAGING_LIMIT_BYTES / 1_000_000_000:.3f} GB，"
+                            f"共享占用={shared_bytes / 1_000_000_000:.3f}/"
+                            f"{LIMIT_BYTES / 1_000_000_000:.3f} GB，"
+                            f"物理可用={free_bytes / 1_000_000_000:.3f} GB。"
+                            "已先上传并释放当前准备好的批次；背压仍然存在，暂缓下一首。"
+                        )
 
             row = track_records.setdefault(relative, {})
             if not final_path.is_file():
@@ -4680,28 +4769,37 @@ def process_trackwise_work(
                     f"不重新下载或覆盖：{relative}"
                 )
 
-            manifest = music_manifest(state)
-            final_key = str(final_path.resolve(strict=False))
-            if not batch_track_confirmed_and_released(final_path, manifest):
-                if not import_and_release_one_track(
-                    final_path, manifest, state, asmrone
-                ):
-                    return False
-            manifest = music_manifest(state)
-            if not batch_track_confirmed_and_released(final_path, manifest):
-                logging.error(
-                    "作品 %s 的单首音轨尚未确认上传并释放；保留当前状态，不开始下一首：%s",
-                    source_ref, final_path,
-                )
-                return False
-            row["completed"] = True
-            row["completed_at"] = int(time.time())
-            row["music_manifest_path"] = final_key
-            save_state(state)
-            logging.info(
-                "逐首处理完成：%s / %s（%s/%s）；云端已确认并释放本地单曲。",
-                source_ref, final_path.name, index, len(selected),
+            # Preserve the just-prepared file and accumulate it for Music upload.
+            # Flush the previous group first if adding this file would exceed either
+            # configured batch limit. The upload helper is restricted to its input
+            # paths so this not-yet-queued file cannot be pulled into the prior batch.
+            current_size = final_path.stat().st_size
+            pending_bytes = sum(
+                entry[3].stat().st_size for entry in pending_uploads.values()
+                if entry[3].is_file()
             )
+            if pending_uploads and (
+                len(pending_uploads) >= UPLOAD_BATCH_MAX_TRACKS
+                or pending_bytes + current_size > UPLOAD_BATCH_MAX_BYTES
+            ):
+                if not flush_pending_uploads():
+                    return False
+
+            row["ready_for_upload"] = True
+            row["ready_for_upload_at"] = int(time.time())
+            pending_uploads[relative] = (index, track, relative, final_path)
+            save_state(state)
+
+            pending_bytes = sum(
+                entry[3].stat().st_size for entry in pending_uploads.values()
+                if entry[3].is_file()
+            )
+            if (
+                len(pending_uploads) >= UPLOAD_BATCH_MAX_TRACKS
+                or pending_bytes >= UPLOAD_BATCH_MAX_BYTES
+            ):
+                if not flush_pending_uploads():
+                    return False
             manifest = music_manifest(state)
 
         rec["trackwise_completed_count"] = len(selected)
@@ -4716,10 +4814,16 @@ def process_trackwise_work(
             path for path in list_local_audio_files(music_manifest(state), state)
             if path.is_relative_to(final_dir)
         ]
-        for path in old_audio:
-            if not import_and_release_one_track(
-                path, music_manifest(state), state, asmrone
-            ):
+        if old_audio:
+            _batch_count, all_confirmed = import_and_release_upload_batches(
+                old_audio,
+                music_manifest(state),
+                state,
+                asmrone,
+                max_tracks=UPLOAD_BATCH_MAX_TRACKS,
+                max_bytes=UPLOAD_BATCH_MAX_BYTES,
+            )
+            if not all_confirmed:
                 return False
 
     # Preserve the existing rating/listened/Marked gate, but only after every
@@ -5641,6 +5745,83 @@ on run argv
 end run
 '''
 
+SHARED_TRACK_MATCH_APPLESCRIPT = r'''
+on run argv
+    set inputFile to POSIX file (item 1 of argv)
+    set rawText to read inputFile as «class utf8»
+    if rawText ends with linefeed then set rawText to text 1 thru -2 of rawText
+    set oldDelimiters to AppleScript's text item delimiters
+    set AppleScript's text item delimiters to tab
+    set fields to text items of rawText
+    set AppleScript's text item delimiters to oldDelimiters
+    if (count of fields) is not 4 then error "Invalid shared-track duplicate-check identity"
+
+    set expectedTitle to item 1 of fields
+    set expectedAlbum to item 2 of fields
+    set expectedArtist to item 3 of fields
+    set expectedDuration to item 4 of fields as real
+    set outputRows to {}
+
+    tell application "Music"
+        -- Search every library track class. A cloud-only shared track has no
+        -- source-file location and is invisible to "every file track".
+        set candidates to every track of library playlist 1 whose name is expectedTitle and album is expectedAlbum
+        repeat with candidateRef in candidates
+            set thisTrack to contents of candidateRef
+            try
+                set classText to (class of thisTrack) as text
+                if classText is "shared track" then
+                    set candidateArtist to ""
+                    set candidateDuration to 0
+                    set identityStatus to "matched"
+                    try
+                        set candidateArtist to artist of thisTrack as text
+                        set candidateDuration to duration of thisTrack as real
+                    on error
+                        set identityStatus to "identity-unreadable"
+                    end try
+
+                    set includeCandidate to false
+                    if identityStatus is "identity-unreadable" then
+                        -- Title+album already matched; unreadable remaining identity
+                        -- is a reason to stop safely, not to assume no duplicate.
+                        set includeCandidate to true
+                    else if candidateArtist is expectedArtist then
+                        set durationDelta to candidateDuration - expectedDuration
+                        if durationDelta < 0 then set durationDelta to 0 - durationDelta
+                        if durationDelta is less than or equal to 1 then set includeCandidate to true
+                    end if
+
+                    if includeCandidate then
+                        set pidText to ""
+                        set cloudText to "unknown"
+                        try
+                            set pidText to persistent ID of thisTrack as text
+                        end try
+                        try
+                            set cloudText to cloud status of thisTrack as text
+                        on error errMsg
+                            set cloudText to "read-error:" & errMsg
+                        end try
+                        set durationText to candidateDuration as text
+                        set safeFields to {pidText, cloudText, classText, candidateArtist, durationText, identityStatus}
+                        set AppleScript's text item delimiters to tab
+                        set end of outputRows to safeFields as text
+                        set AppleScript's text item delimiters to oldDelimiters
+                    end if
+                end if
+            end try
+        end repeat
+    end tell
+
+    set AppleScript's text item delimiters to linefeed
+    set outputText to outputRows as text
+    set AppleScript's text item delimiters to oldDelimiters
+    return outputText
+end run
+'''
+
+
 STATUS_APPLESCRIPT = r'''
 on run argv
     set inputFile to POSIX file (item 1 of argv)
@@ -5754,15 +5935,19 @@ on run argv
     tell application "Music"
         -- Verify both identifiers without coercing Music's location property to POSIX text.
         -- The location-is-alias predicate is also used by LOCATION_STATUS_APPLESCRIPT.
-        set targetTracks to (every file track of library playlist 1 whose persistent ID is pidValue)
+        set targetTracks to (every track of library playlist 1 whose persistent ID is pidValue)
         if (count of targetTracks) is 0 then
             return pidValue & (ASCII character 9) & "not-found"
         end if
         if (count of targetTracks) is not 1 then
-            error "Persistent ID is not unique; refusing to delete: " & pidValue
+            error "Persistent ID is not unique across Music track classes; refusing to delete: " & pidValue
         end if
 
         set thisTrack to item 1 of targetTracks
+        set trackClass to (class of thisTrack) as text
+        if trackClass is not "file track" then
+            error "Persistent ID resolves to a non-file Music track (" & trackClass & "); refusing to delete: " & pidValue
+        end if
         try
             set trackLocation to location of thisTrack
             if trackLocation is missing value then error "Music returned no local file location"
@@ -6149,6 +6334,16 @@ def reconcile_music_import_after_error(path_text: str) -> tuple[str, str] | None
 
 def import_one_file_into_music(path_text: str) -> tuple[str, str]:
     """Import exactly one path, reconciling uncertain outcomes before idempotent retry."""
+    # A successful cloud-only shared track can coexist with an old/error file-track
+    # entry. Never add another copy until this independent library representation
+    # has been checked by title, album, artist, and duration.
+    shared_matches = query_matching_shared_tracks(path_text)
+    if shared_matches:
+        raise SharedTrackDuplicateDetected(
+            f"检测到可能已存在的 Apple Music shared track；暂停重新导入："
+            f"{Path(path_text).name}；匹配记录={shared_matches}",
+            shared_matches,
+        )
     last_error: Exception | None = None
     for attempt in range(1, MUSIC_IMPORT_MAX_ATTEMPTS + 1):
         try:
@@ -6249,9 +6444,14 @@ def import_files_into_music(files: list[Path], manifest: dict[str, Any], state: 
             work_root, ref = work_root_and_ref_for_path(path)
             match = re.search(r"(\d+)$", ref)
             work_id = int(match.group(1)) if match else None
-            ambiguous = any(
+            shared_duplicate = isinstance(exc, SharedTrackDuplicateDetected)
+            shared_check_failed = isinstance(exc, SharedTrackCheckFailed)
+            ambiguous = shared_duplicate or shared_check_failed or any(
                 marker in str(exc).casefold()
-                for marker in ("结果存在歧义", "多个曲库匹配", "元数据候选", "无法安全", "不唯一")
+                for marker in (
+                    "结果存在歧义", "多个曲库匹配", "元数据候选", "无法安全", "不唯一",
+                    "shared track", "云端重复曲目核对",
+                )
             )
             preserved_fields = (
                 "is_apple_aac_fallback", "fallback_for", "deferred_conversion_retry_work_id",
@@ -6272,10 +6472,18 @@ def import_files_into_music(files: list[Path], manifest: dict[str, Any], state: 
                 "import_error": str(exc)[-3000:],
                 "import_failed_at": int(time.time()),
             }
+            if shared_duplicate:
+                failure_record["shared_track_duplicate"] = True
+                failure_record["shared_track_duplicate_checked_at"] = int(time.time())
+                failure_record["shared_track_matches"] = getattr(exc, "matches", [])
+            if shared_check_failed:
+                failure_record["shared_track_check_failed"] = True
+                failure_record["shared_track_duplicate_checked_at"] = int(time.time())
             if ambiguous:
                 failure_record["manual_review_required"] = True
                 failure_record["manual_review_reason"] = (
-                    "Apple Music 导入后曲库匹配存在歧义；为避免重复记录，不自动重新编码或再次导入："
+                    "Apple Music 导入前检测到可能已存在的云端 shared track，"
+                    "或无法安全完成重复曲目核对；为避免重复记录，不自动重新编码、删除或再次导入："
                     + str(exc)[-1800:]
                 )
                 failure_record["retry_exhausted"] = True
@@ -6395,6 +6603,169 @@ def query_cloud_statuses(pids: list[str]) -> dict[str, str]:
     if set(results) != set(pids):
         raise RuntimeError("Apple Music 云端状态查询不完整；本次不会移除任何本地文件或 Marked 条目。")
     return results
+
+
+def query_cloud_statuses_with_recovery(
+    pids: list[str], state: dict[str, Any]
+) -> dict[str, str]:
+    """Retry cloud-state reads after asking Music to launch/wake, without re-importing tracks."""
+    recovery_attempts = 0
+    while True:
+        try:
+            statuses = query_cloud_statuses(pids)
+        except Exception as exc:
+            if recovery_attempts >= MUSIC_STATUS_QUERY_RECOVERY_ATTEMPTS:
+                message = (
+                    "Apple Music 云端状态查询在连续 "
+                    f"{MUSIC_STATUS_QUERY_RECOVERY_ATTEMPTS} 次重新启动/唤醒尝试后仍失败；"
+                    "本次自动化已停止。所有未确认音轨、本地文件、Music 资料库记录和 Marked 项均保留；"
+                    "不会重新导入、删除曲库记录或释放本地文件。"
+                    f"最后错误：{str(exc)[-1500:]}"
+                )
+                atomic_write_json(MUSIC_MANIFEST_FILE, music_manifest(state))
+                save_state(state)
+                logging.error(message)
+                raise RuntimeError(message) from exc
+
+            recovery_attempts += 1
+            logging.warning(
+                "Apple Music 云端状态查询失败；准备第 %s/%s 次重新启动/唤醒 Music，"
+                "随后立即重新查询。未确认文件和曲库记录均保留。原因：%s",
+                recovery_attempts, MUSIC_STATUS_QUERY_RECOVERY_ATTEMPTS, exc,
+            )
+            try:
+                ensure_apple_music_running(relaunch=True, max_attempts=1)
+            except Exception as launch_exc:
+                logging.error(
+                    "Apple Music 第 %s/%s 次后台启动/前台回退仍未就绪；"
+                    "不会停止本轮恢复，会继续下一次启动与状态请求：%s",
+                    recovery_attempts, MUSIC_STATUS_QUERY_RECOVERY_ATTEMPTS, launch_exc,
+                )
+            else:
+                logging.info(
+                    "Apple Music 第 %s/%s 次启动/唤醒检查已就绪；正在重新请求云端状态。",
+                    recovery_attempts, MUSIC_STATUS_QUERY_RECOVERY_ATTEMPTS,
+                )
+            atomic_write_json(MUSIC_MANIFEST_FILE, music_manifest(state))
+            save_state(state)
+            time.sleep(MUSIC_STATUS_QUERY_RECOVERY_DELAY_SECONDS)
+            continue
+
+        state.pop("music_status_query_error_since_epoch", None)
+        return statuses
+
+
+def query_matching_shared_tracks(path_text: str) -> list[dict[str, Any]]:
+    """Find possible cloud-only shared-track duplicates using strict audio metadata."""
+    path = Path(path_text)
+    try:
+        if path.suffix.casefold() == ".m4a":
+            from mutagen.mp4 import MP4
+            audio = MP4(path)
+            tags = audio.tags or {}
+            title = str((tags.get("©nam") or [""])[0]).strip()
+            album = str((tags.get("©alb") or [""])[0]).strip()
+            artist = str((tags.get("©ART") or [""])[0]).strip()
+        elif path.suffix.casefold() == ".mp3":
+            from mutagen.mp3 import MP3
+            audio = MP3(path)
+            tags = audio.tags or {}
+
+            def frame_text(frame_id: str) -> str:
+                frame = tags.get(frame_id)
+                values = getattr(frame, "text", []) if frame is not None else []
+                return str(values[0]).strip() if values else ""
+
+            title = frame_text("TIT2")
+            album = frame_text("TALB")
+            artist = frame_text("TPE1")
+        else:
+            raise ValueError(f"不支持的音频格式：{path.suffix}")
+        duration = float(audio.info.length)
+    except Exception as exc:
+        raise SharedTrackCheckFailed(
+            f"云端重复曲目核对无法读取本地音轨元数据：{path}；{exc}"
+        ) from exc
+
+    identity = [title, album, artist, f"{duration:.3f}"]
+    if not title or not album or not artist or duration <= 0:
+        raise SharedTrackCheckFailed(
+            f"云端重复曲目核对缺少标题、专辑、艺人或有效时长：{path}"
+        )
+    if any(any(char in value for char in "\t\r\n") for value in identity):
+        raise SharedTrackCheckFailed(f"云端重复曲目核对元数据含制表符/换行符：{path}")
+
+    try:
+        output = run_osascript(
+            SHARED_TRACK_MATCH_APPLESCRIPT,
+            ["\t".join(identity)],
+            "检查 Apple Music 云端 shared track 重复项",
+            timeout=180,
+        )
+    except Exception as exc:
+        raise SharedTrackCheckFailed(
+            f"Apple Music 云端 shared track 重复曲目核对失败：{exc}"
+        ) from exc
+
+    matches: list[dict[str, Any]] = []
+    for line in output.replace("\r", "\n").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) != 6:
+            raise SharedTrackCheckFailed(
+                f"Apple Music shared track 核对回执格式异常：{line!r}"
+            )
+        pid, status, track_class, candidate_artist, candidate_duration, identity_status = parts
+        if track_class.strip().casefold() != "shared track":
+            raise SharedTrackCheckFailed(
+                f"Apple Music shared track 核对返回了意外类型：{track_class!r}"
+            )
+        try:
+            duration_value = float(candidate_duration)
+        except (TypeError, ValueError):
+            duration_value = None
+        matches.append({
+            "persistent_id": pid.strip(),
+            "cloud_status": status.strip().casefold() or "unknown",
+            "class": track_class.strip(),
+            "artist": candidate_artist.strip(),
+            "duration": duration_value,
+            "identity_status": identity_status.strip() or "matched",
+        })
+    return matches
+
+
+def mark_shared_track_manual_review(
+    path_text: str,
+    record: dict[str, Any],
+    *,
+    reason: str,
+    matches: list[dict[str, Any]] | None = None,
+    check_failed: bool = False,
+) -> None:
+    """Persistently isolate a track when a cloud-only duplicate may already exist."""
+    already_flagged = bool(record.get("manual_review_required"))
+    record["manual_review_required"] = True
+    record["manual_review_reason"] = reason
+    record["deferred_upload_error"] = True
+    record["deferred_upload_pending"] = True
+    record["deferred_reason"] = reason
+    # A previously checkpointed retry copy is retained for manual inspection,
+    # but must no longer re-enter the automatic retry-resume loop.
+    record["retry_copy_pending"] = False
+    record["shared_track_duplicate_checked_at"] = int(time.time())
+    if check_failed:
+        record["shared_track_check_failed"] = True
+    else:
+        record["shared_track_duplicate"] = True
+        record["shared_track_matches"] = matches or []
+    if not already_flagged:
+        logging.warning(
+            "检测到可能已存在的 Apple Music shared track，或无法安全检查云端重复项；"
+            "已暂停该曲目的删除/重新导入并保留本地文件：%s；原因：%s",
+            path_text, reason,
+        )
 
 
 def query_tracks_by_location(paths: list[str]) -> dict[str, list[tuple[str, str]]]:
@@ -6931,11 +7302,23 @@ def sha256_file(path: Path) -> str:
 
 
 def remove_music_library_track(path_text: str, record: dict[str, Any]) -> None:
-    """Remove one exact Music library entry after its replacement copy is verified."""
+    """Remove one exact local file-track only when no matching shared track exists."""
     pid = str(record.get("persistent_id") or "")
     if not pid:
         raise RuntimeError(f"移除 Music 曲目之前缺少 persistent ID：{path_text}")
     expected_path = str(Path(path_text).resolve(strict=False))
+    metadata_path = expected_path
+    if not Path(metadata_path).is_file():
+        retry_copy = Path(str(record.get("retry_copy_path") or ""))
+        if retry_copy.is_file() and not retry_copy.is_symlink():
+            metadata_path = str(retry_copy.resolve())
+    shared_matches = query_matching_shared_tracks(metadata_path)
+    if shared_matches:
+        raise SharedTrackDuplicateDetected(
+            f"删除前发现可能已存在的 Apple Music shared track；拒绝删除/重导："
+            f"{Path(expected_path).name}；匹配记录={shared_matches}",
+            shared_matches,
+        )
     try:
         output = run_osascript(
             REMOVE_MUSIC_TRACK_APPLESCRIPT,
@@ -6947,19 +7330,24 @@ def remove_music_library_track(path_text: str, record: dict[str, Any]) -> None:
         if rows not in ([f"{pid}\tdeleted"], [f"{pid}\tnot-found"]):
             raise RuntimeError(f"Music 删除回执不符合预期：{output!r}")
     except Exception as exc:
+        # STATUS_APPLESCRIPT searches every Music track class, unlike a local-path
+        # query that can only see file tracks. Only a global not-found proves the
+        # exact PID disappeared; a shared/cloud-only record must never be mistaken
+        # for a successful deletion.
         try:
-            found = query_tracks_by_location([expected_path]).get(expected_path, [])
+            remaining_status = query_cloud_statuses([pid]).get(pid, "")
         except Exception as lookup_exc:
             raise RuntimeError(
-                f"Music 删除结果不确定，且无法按原路径核验；保留已校验的副本。"
-                f"删除错误：{exc}；路径核验错误：{lookup_exc}"
+                f"Music 删除结果不确定，且无法按全部曲目类型核验 Persistent ID；"
+                f"保留已校验的副本。删除错误：{exc}；状态核验错误：{lookup_exc}"
             ) from exc
-        if not found:
-            logging.warning("Music 删除调用异常，但已确认原路径不再关联曲库曲目：%s", expected_path)
+        if remaining_status == "not-found":
+            logging.warning("Music 删除调用异常，但已按全部曲目类型确认 Persistent ID 不存在：%s", pid)
             return
-        if len(found) == 1 and found[0][0] == pid:
-            raise RuntimeError(f"Music 仍保留原 persistent ID {pid}；不重新导入副本。错误：{exc}") from exc
-        raise RuntimeError(f"Music 原路径出现新的或不唯一曲目映射；不自动删除或重导：{found}") from exc
+        raise RuntimeError(
+            f"Music 资料库仍能找到 Persistent ID {pid}（状态={remaining_status or 'unknown'}）；"
+            f"拒绝继续重新导入。删除错误：{exc}"
+        ) from exc
 
 
 def copy_cloud_error_retry_file(source_key: str, record: dict[str, Any], attempt: int) -> Path:
@@ -7159,10 +7547,48 @@ def retry_cloud_error_tracks(
         atomic_write_json(MUSIC_MANIFEST_FILE, manifest)
         save_state(state)
 
+    changed = bool(reconciled_receipts)
     candidates.update(
         key for key, rec in manifest.items()
-        if isinstance(rec, dict) and rec.get("retry_copy_pending") and not rec.get("retry_exhausted")
+        if isinstance(rec, dict) and rec.get("retry_copy_pending")
+        and not rec.get("retry_exhausted") and not rec.get("manual_review_required")
     )
+
+    # Check before copying or deleting the old Music entry. Any matching cloud-only
+    # shared track, including one whose status cannot be read, pauses this one track.
+    checked_candidates: set[str] = set()
+    for key in sorted(candidates):
+        rec = manifest.get(key)
+        if not isinstance(rec, dict) or rec.get("manual_review_required") or rec.get("retry_exhausted"):
+            continue
+        check_path = key
+        if not Path(check_path).is_file():
+            retry_copy_text = str(rec.get("retry_copy_path") or "")
+            if retry_copy_text and Path(retry_copy_text).is_file():
+                check_path = retry_copy_text
+        try:
+            shared_matches = query_matching_shared_tracks(check_path)
+        except SharedTrackCheckFailed as exc:
+            mark_shared_track_manual_review(
+                key, rec, reason=str(exc), check_failed=True,
+            )
+            changed = True
+            continue
+        if shared_matches:
+            mark_shared_track_manual_review(
+                key, rec,
+                reason=(
+                    "Music 中已有元数据匹配的 cloud-only shared track；"
+                    "为避免重复记录，不自动删除旧条目或重新上传。匹配项："
+                    + str(shared_matches)
+                ),
+                matches=shared_matches,
+            )
+            changed = True
+            continue
+        checked_candidates.add(key)
+    candidates = checked_candidates
+
     groups: dict[str, list[str]] = {}
     for key in candidates:
         rec = manifest.get(key)
@@ -7178,7 +7604,6 @@ def retry_cloud_error_tracks(
             continue
         groups.setdefault(ref, []).append(key)
 
-    changed = bool(reconciled_receipts)
     for work_ref, keys in groups.items():
         prepared: list[tuple[str, dict[str, Any], Path | None, int]] = []
         final_keys: set[str] = set()
@@ -7216,7 +7641,7 @@ def retry_cloud_error_tracks(
                 if (
                     not isinstance(other, dict)
                     or str(other.get("work_ref") or "").casefold() != work_ref.casefold()
-                    or other_key in set(keys)
+                    or other_key in {item[0] for item in prepared}
                     or other.get("local_removed")
                     or other.get("discarded_retry")
                     or other.get("superseded_by_successful_fallback")
@@ -7276,9 +7701,23 @@ def retry_cloud_error_tracks(
             if not copy_path.is_file() or copy_path.is_symlink():
                 raise RuntimeError(f"重试副本不存在或不安全：{copy_path}")
 
+        safe_prepared: list[tuple[str, dict[str, Any], Path | None, int]] = []
         for key, rec, copy_path, attempt in prepared:
             if not rec.get("retry_removed_from_music"):
-                remove_music_library_track(key, rec)
+                try:
+                    remove_music_library_track(key, rec)
+                except SharedTrackDuplicateDetected as exc:
+                    mark_shared_track_manual_review(
+                        key, rec, reason=str(exc), matches=exc.matches,
+                    )
+                    changed = True
+                    continue
+                except SharedTrackCheckFailed as exc:
+                    mark_shared_track_manual_review(
+                        key, rec, reason=str(exc), check_failed=True,
+                    )
+                    changed = True
+                    continue
                 old_pid = str(rec.get("persistent_id") or "")
                 if old_pid:
                     old_ids = rec.setdefault("previous_persistent_ids", [])
@@ -7304,6 +7743,13 @@ def retry_cloud_error_tracks(
                 atomic_write_json(MUSIC_MANIFEST_FILE, manifest)
                 save_state(state)
                 changed = True
+            safe_prepared.append((key, rec, copy_path, attempt))
+        prepared = safe_prepared
+        if not prepared:
+            atomic_write_json(MUSIC_MANIFEST_FILE, manifest)
+            save_state(state)
+            continue
+        final_keys.intersection_update({item[0] for item in prepared})
 
         if final_keys:
             for key in final_keys:
@@ -7854,12 +8300,13 @@ def retry_deferred_audio_transcodes(
 
 
 def wait_until_uploaded_and_release(state: dict[str, Any], asmrone: str) -> bool:
-    """Release successes, retry explicit Music errors, and bound no-progress waits.
+    """Release successes and retry explicit Music errors while protecting uncertain imports.
 
     Normal uploading/pending tracks settle first. Explicit Cloud Status=error tracks
-    are retried three times from byte-verified copies. The RJ folder moves to Downloads
-    before retry three so a failed final attempt keeps a valid Music file location.
-    Unchanged unknown/pending states are retained for manual review after one hour.
+    are retried three times from byte-verified copies. Cloud-state query execution
+    errors trigger up to five Music launch/wake attempts and immediate re-queries;
+    only then does this run abort with all uncertain data preserved. Unchanged
+    unknown/pending states remain eligible for manual review after one hour.
     """
     manifest = music_manifest(state)
     successful = {str(x).casefold() for x in USER_CONFIG.UPLOAD_SUCCESS_STATUSES}
@@ -7955,6 +8402,8 @@ def wait_until_uploaded_and_release(state: dict[str, Any], asmrone: str) -> bool
         if isinstance(value, dict)
         and value.get("manual_review_required")
         and not value.get("retry_exhausted")
+        and not value.get("shared_track_duplicate")
+        and not value.get("shared_track_check_failed")
         and not value.get("local_removed")
         and Path(key).is_file()
         and key not in _MANUAL_REVIEW_PROBED_PATHS
@@ -8054,36 +8503,13 @@ def wait_until_uploaded_and_release(state: dict[str, Any], asmrone: str) -> bool
             break
 
         try:
-            statuses = query_cloud_statuses(pids)
-        except Exception as exc:
-            now = int(time.time())
-            since = state.get("music_status_query_error_since_epoch")
-            if not isinstance(since, (int, float)):
-                since = now
-                state["music_status_query_error_since_epoch"] = since
-            elapsed = now - int(since)
-            if elapsed >= UPLOAD_STATUS_STALL_TIMEOUT_SECONDS:
-                for key, record in active.items():
-                    mark_manual_review(
-                        key, record,
-                        f"Apple Music 云端状态查询连续失败 {UPLOAD_STATUS_STALL_TIMEOUT_SECONDS // 60} 分钟；"
-                        f"最后错误：{str(exc)[-1000:]}",
-                    )
-                state.pop("music_status_query_error_since_epoch", None)
-                atomic_write_json(MUSIC_MANIFEST_FILE, manifest)
-                save_state(state)
-                logging.error("Apple Music 状态服务连续一小时不可读取；保留全部音轨并解除无限等待。")
-                continue
-            logging.warning(
-                "Apple Music 云端状态暂时不可读取；本地文件和 Marked 均保留；"
-                "已连续失败 %s 秒，%s 秒后重试。原因：%s",
-                elapsed, UPLOAD_POLL_SECONDS, exc,
-            )
+            statuses = query_cloud_statuses_with_recovery(pids, state)
+        except Exception:
+            # A cloud-state query failure is not a track upload failure. Keep every
+            # pending record intact and abort the current automation run.
             atomic_write_json(MUSIC_MANIFEST_FILE, manifest)
             save_state(state)
-            time.sleep(UPLOAD_POLL_SECONDS)
-            continue
-        state.pop("music_status_query_error_since_epoch", None)
+            raise
 
         # Any terminal/error/not-found PID is reconciled by exact source location.
         # This detects a track the user manually re-imported under a new persistent ID.
@@ -8172,7 +8598,6 @@ def wait_until_uploaded_and_release(state: dict[str, Any], asmrone: str) -> bool
                                 retry_row["retry_completed"] = True
                                 retry_row["retry_completed_at"] = int(time.time())
                                 retry_row["retry_output_uploaded"] = True
-                    logging.info("已释放单首确认上传的本地音轨：%s", key)
                 except Exception as exc:
                     record["deferred_upload_pending"] = True
                     record["deferred_reason"] = f"上传已确认，但本地单轨释放失败：{exc}"
@@ -8515,6 +8940,83 @@ tell application "Music"
 end tell
 '''
 
+MUSIC_UI_ACCESS_PROBE_APPLESCRIPT = r'''
+tell application "System Events"
+    tell application process "Music"
+        set windowCount to count of windows
+        return "music-ui-access-ok:" & (windowCount as text)
+    end tell
+end tell
+'''
+
+# Only dismiss the explicit cloud-upload confirmation, and only through its
+# affirmative "stay open" control. Any unknown alert is left untouched.
+MUSIC_CLOUD_UPLOAD_QUIT_DIALOG_APPLESCRIPT = r'''
+tell application "System Events"
+    tell application process "Music"
+        repeat with windowRef in windows
+            set combinedText to ""
+            set safeButton to missing value
+            try
+                set combinedText to name of windowRef as text
+            end try
+            try
+                set uiElements to (entire contents of windowRef) as list
+            on error
+                return "ui-tree-unreadable"
+            end try
+
+            repeat with elementRef in uiElements
+                set elementRole to ""
+                set elementName to ""
+                set elementValue to ""
+                set elementDescription to ""
+                try
+                    set elementRole to role of elementRef as text
+                end try
+                try
+                    set elementName to name of elementRef as text
+                    set combinedText to combinedText & " " & elementName
+                end try
+                try
+                    set elementValue to value of elementRef as text
+                    set combinedText to combinedText & " " & elementValue
+                end try
+                try
+                    set elementDescription to description of elementRef as text
+                    set combinedText to combinedText & " " & elementDescription
+                end try
+
+                if elementRole is "AXButton" then
+                    if elementName is "不退出" or elementName is "不要退出" or elementName is "Don't Quit" or elementName is "Don’t Quit" or elementName is "Do Not Quit" or elementName is "終了しない" or elementName is "종료 안 함" or elementName is "Cancel" then
+                        set safeButton to elementRef
+                    end if
+                end if
+            end repeat
+
+            set uploadWarningFound to false
+            ignoring case
+                if (combinedText contains "云端音乐资料库" and combinedText contains "上传" and combinedText contains "取消") or ¬
+                    (combinedText contains "cloud music library" and combinedText contains "upload" and combinedText contains "cancel") or ¬
+                    (combinedText contains "icloud music library" and combinedText contains "upload" and combinedText contains "cancel") or ¬
+                    (combinedText contains "クラウドミュージックライブラリ" and combinedText contains "アップロード" and combinedText contains "キャンセル") then
+                    set uploadWarningFound to true
+                end if
+            end ignoring
+
+            if uploadWarningFound then
+                if safeButton is missing value then
+                    return "cloud-warning-without-safe-button"
+                end if
+                click safeButton
+                return "dismissed-cloud-upload-warning"
+            end if
+        end repeat
+    end tell
+end tell
+return "no-cloud-upload-warning"
+'''
+
 
 def _wait_for_music_readiness(timeout_seconds: int, action: str) -> None:
     """Wait until Music responds to Apple Events and its library playlist is readable."""
@@ -8576,45 +9078,246 @@ def _wait_for_music_readiness(timeout_seconds: int, action: str) -> None:
         time.sleep(min(MUSIC_APP_READY_POLL_SECONDS, remaining))
 
 
-def ensure_apple_music_running() -> None:
-    """Start Music hidden, then verify Apple Events and library readiness before importing."""
-    if _music_process_running():
-        logging.info("Apple Music 进程已存在；先验证 Apple Events 与资料库是否就绪。")
-    else:
-        logging.info("Apple Music 当前未运行；将在后台隐藏启动应用，不切换当前前台应用。")
+def ensure_apple_music_running(
+    *, relaunch: bool = False, max_attempts: int = MUSIC_APP_START_RETRY_ATTEMPTS
+) -> None:
+    """Start/wake Music hidden first, fall back to foreground, and verify its library."""
+    attempts = max(1, int(max_attempts))
+    last_error = "尚未执行启动检查"
+
+    for attempt in range(1, attempts + 1):
+        try:
+            process_running = _music_process_running()
+        except Exception as exc:
+            process_running = False
+            logging.warning("无法确认 Apple Music 进程状态；仍将尝试启动：%s", exc)
+
+        if process_running and not relaunch and attempt == 1:
+            logging.info("Apple Music 进程已存在；先验证 Apple Events 与资料库是否就绪。")
+            try:
+                _wait_for_music_readiness(MUSIC_APP_START_TIMEOUT_SECONDS, "检查 Music.app")
+                return
+            except Exception as exc:
+                hidden_error = exc
+        else:
+            if process_running:
+                logging.info(
+                    "Apple Music 状态恢复第 %s/%s 次：请求后台重新唤醒应用。",
+                    attempt, attempts,
+                )
+            else:
+                logging.info(
+                    "Apple Music 当前未运行；第 %s/%s 次尝试后台隐藏启动，不切换当前前台应用。",
+                    attempt, attempts,
+                )
+            try:
+                result = subprocess.run(
+                    ["/usr/bin/open", "-g", "-j", "-a", "Music"],
+                    text=True,
+                    capture_output=True,
+                    timeout=30,
+                )
+                if result.returncode != 0:
+                    raise RuntimeError(
+                        f"后台启动命令失败：{(result.stderr or result.stdout or '').strip()[-1200:]}"
+                    )
+                readiness_action = "后台唤醒 Music.app" if relaunch else "启动/检查 Music.app"
+                _wait_for_music_readiness(MUSIC_APP_START_TIMEOUT_SECONDS, readiness_action)
+                return
+            except Exception as exc:
+                hidden_error = exc
+
+        logging.warning(
+            "Apple Music 后台启动/唤醒未成功（第 %s/%s 次）；改为尝试前台启动。原因：%s",
+            attempt, attempts, hidden_error,
+        )
+        try:
+            result = subprocess.run(
+                ["/usr/bin/open", "-a", "Music"],
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(
+                    f"前台启动命令失败：{(result.stderr or result.stdout or '').strip()[-1200:]}"
+                )
+            _wait_for_music_readiness(MUSIC_APP_START_TIMEOUT_SECONDS, "前台启动 Music.app")
+            logging.info("Apple Music 已通过前台启动恢复就绪。")
+            return
+        except Exception as exc:
+            last_error = f"后台启动/唤醒失败：{hidden_error}；前台启动失败：{exc}"
+            logging.warning(
+                "Apple Music 第 %s/%s 次启动尝试仍未就绪；保留所有音轨和曲库记录：%s",
+                attempt, attempts, last_error,
+            )
+            if attempt < attempts:
+                time.sleep(MUSIC_STATUS_QUERY_RECOVERY_DELAY_SECONDS)
+
+    raise RuntimeError(
+        f"Apple Music 连续 {attempts} 次后台启动/前台回退后仍未进入就绪状态；"
+        f"本次操作停止且不会导入或释放任何音轨。最后错误：{last_error}"
+    )
+
+
+def _run_music_ui_script(script: str, action: str) -> str:
+    """Run a bounded System Events query and surface permission/UI errors clearly."""
+    try:
         result = subprocess.run(
-            ["/usr/bin/open", "-g", "-j", "-a", "Music"],
+            ["/usr/bin/osascript", "-e", script],
             text=True,
             capture_output=True,
-            timeout=30,
+            timeout=MUSIC_APP_UI_SCRIPT_TIMEOUT_SECONDS,
         )
-        if result.returncode != 0:
-            raise RuntimeError(
-                "无法启动 Apple Music："
-                f"{(result.stderr or result.stdout or '').strip()[-1200:]}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"{action}失败：{exc}") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[-1200:]
+        raise RuntimeError(
+            f"{action}失败：{detail or f'osascript 退出码 {result.returncode}'}。"
+            "请确认启动自动化的 Terminal/iTerm 已获准使用 macOS 辅助功能，"
+            "并允许其通过自动化控制 System Events。"
+        )
+    return (result.stdout or "").strip()
+
+
+def verify_music_ui_scripting_access() -> None:
+    """Check UI scripting permission before issuing any quit request."""
+    output = _run_music_ui_script(
+        MUSIC_UI_ACCESS_PROBE_APPLESCRIPT,
+        "检查 Apple Music 辅助功能访问权限",
+    )
+    if not output.startswith("music-ui-access-ok:"):
+        raise RuntimeError(
+            f"Apple Music 辅助功能预检查回执异常：{output!r}；"
+            "不会请求退出 Music，也不会开始下一批。"
+        )
+    logging.info("Apple Music 辅助功能访问检查通过；允许安全识别云端上传退出提示。")
+
+
+def dismiss_music_cloud_upload_quit_dialog() -> str:
+    """Return a known UI state; never click a quit/confirm button."""
+    output = _run_music_ui_script(
+        MUSIC_CLOUD_UPLOAD_QUIT_DIALOG_APPLESCRIPT,
+        "检查 Apple Music 云端上传退出提示",
+    )
+    if output not in {
+        "no-cloud-upload-warning",
+        "dismissed-cloud-upload-warning",
+        "cloud-warning-without-safe-button",
+        "ui-tree-unreadable",
+    }:
+        raise RuntimeError(f"Apple Music 退出提示检测返回未知状态：{output!r}")
+    return output
+
+
+def _stop_music_quit_request(process: subprocess.Popen[str]) -> None:
+    """Stop only the waiting osascript client; never terminate Music.app."""
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            logging.error(
+                "已请求结束等待中的 osascript 客户端，但它未在 5 秒内退出；"
+                "不会对 Apple Music 进程执行任何强制操作。"
             )
-    _wait_for_music_readiness(MUSIC_APP_START_TIMEOUT_SECONDS, "启动/检查 Music.app")
+
+
+def request_music_quit_once() -> str:
+    """Request a normal quit and monitor/dismiss only the explicit upload warning."""
+    try:
+        process = subprocess.Popen(
+            ["/usr/bin/osascript", "-e", 'tell application "Music" to quit'],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"无法请求 Apple Music 正常退出：{exc}") from exc
+
+    deadline = time.monotonic() + MUSIC_APP_QUIT_TIMEOUT_SECONDS
+    while True:
+        try:
+            dialog_state = dismiss_music_cloud_upload_quit_dialog()
+        except Exception:
+            _stop_music_quit_request(process)
+            raise
+
+        if dialog_state == "dismissed-cloud-upload-warning":
+            # We clicked only the explicit "不退出/Don't Quit" control in the
+            # window whose text says a cloud upload would be cancelled.
+            try:
+                process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                _stop_music_quit_request(process)
+            if not _music_process_running():
+                raise RuntimeError(
+                    "已选择 Apple Music 的“不退出”按钮，但 Music 进程仍意外消失；"
+                    "为防止云端任务中断，停止后续批次。"
+                )
+            return "cloud-upload-pending"
+
+        if dialog_state in {"cloud-warning-without-safe-button", "ui-tree-unreadable"}:
+            _stop_music_quit_request(process)
+            raise RuntimeError(
+                "Apple Music 出现云端上传退出提示，但无法可靠识别“不退出”按钮或读取界面；"
+                "已保留 Music 运行，不会点击任何退出按钮，也不会开始下一批。"
+            )
+
+        if process.poll() is not None:
+            stdout, stderr = process.communicate()
+            if not _music_process_running():
+                return "exited"
+            try:
+                _wait_for_music_process(
+                    False, MUSIC_APP_QUIT_TIMEOUT_SECONDS, "等待 Music.app 完成正常退出"
+                )
+            except Exception as exc:
+                detail = (stderr or stdout or "").strip()[-1200:]
+                raise RuntimeError(
+                    "Apple Music 的正常退出请求已经返回，但进程仍未退出，且未发现可安全处理的云端上传提示；"
+                    f"不会强制结束 Music。详情：{detail or exc}"
+                ) from exc
+            return "exited"
+
+        if time.monotonic() >= deadline:
+            _stop_music_quit_request(process)
+            if not _music_process_running():
+                return "exited"
+            raise RuntimeError(
+                f"Apple Music 在 {MUSIC_APP_QUIT_TIMEOUT_SECONDS} 秒内没有完成正常退出，"
+                "且未识别到可安全点击的云端上传提示；Music 保持运行，后续批次暂停。"
+            )
+        time.sleep(1)
 
 
 def restart_apple_music_after_batch() -> None:
-    """Quit Music normally after a settled batch; never use kill/terminate."""
+    """Quit only after Music itself no longer warns that cloud uploads would be canceled."""
     if not _music_process_running():
         logging.info("当前批次结束时 Apple Music 已不在运行，无需退出。")
         return
-    logging.info("当前小批次已完成云端核验与本地释放；正在正常退出 Apple Music。")
-    result = subprocess.run(
-        ["/usr/bin/osascript", "-e", 'tell application "Music" to quit'],
-        text=True,
-        capture_output=True,
-        timeout=MUSIC_APP_QUIT_TIMEOUT_SECONDS,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(
-            "Apple Music 未能正常退出；为避免打断应用状态，不会强制结束进程："
-            f"{(result.stderr or result.stdout or '').strip()[-1200:]}"
+
+    # Do this before sending 'quit': if UI scripting is not authorized, never open
+    # an upload-cancel confirmation that the automation cannot safely dismiss.
+    verify_music_ui_scripting_access()
+
+    while True:
+        result = request_music_quit_once()
+        if result == "exited":
+            _wait_for_music_process(False, MUSIC_APP_QUIT_TIMEOUT_SECONDS, "退出 Music.app")
+            logging.info("Apple Music 已正常退出；本批次结束。下一批开始前会重新启动。")
+            return
+        if result != "cloud-upload-pending":
+            raise RuntimeError(f"Apple Music 退出检查返回未知结果：{result!r}")
+
+        logging.warning(
+            "Apple Music 明确提示仍有云端音乐资料库上传任务；已自动选择“不退出”，"
+            "Music 将保持运行。本批已确认音轨不会重复导入；等待 %s 秒后重新检查，"
+            "直到 Music 不再显示该提示并能正常退出。",
+            MUSIC_CLOUD_UPLOAD_QUIT_RETRY_DELAY_SECONDS,
         )
-    _wait_for_music_process(False, MUSIC_APP_QUIT_TIMEOUT_SECONDS, "退出 Music.app")
-    logging.info("Apple Music 已正常退出；本批次结束。下一批开始前会重新启动。")
+        time.sleep(MUSIC_CLOUD_UPLOAD_QUIT_RETRY_DELAY_SECONDS)
 
 
 def batch_track_confirmed_and_released(path: Path, manifest: dict[str, Any]) -> bool:
@@ -8701,7 +9404,10 @@ def import_and_release_upload_batches(
                 batch_number, len(unresolved), [path.name for path in unresolved[:10]],
             )
             return batch_number, False
-        remaining = list_local_audio_files(manifest, state)
+        remaining = [
+            path for path in remaining
+            if not batch_track_confirmed_and_released(path, manifest)
+        ]
     logging.info("当前可导入音轨均已确认上传并释放；Apple Music 已在本批结束后退出。")
     return batch_number, True
 
@@ -8836,11 +9542,16 @@ def batch_main() -> int:
         existing_formal_audio = list_local_audio_files(manifest, state)
         if existing_formal_audio:
             logging.info(
-                "发现正式目录已有 %s 首待上传/释放音轨；先逐首处理完毕，再开始新的 Marked 音轨。",
+                "发现正式目录已有 %s 首待上传/释放音轨；按配置分批处理完毕，再开始新的 Marked 音轨。",
                 len(existing_formal_audio),
             )
             _drained_count, drained_confirmed = import_and_release_upload_batches(
-                existing_formal_audio, manifest, state, asmrone, max_tracks=1
+                existing_formal_audio,
+                manifest,
+                state,
+                asmrone,
+                max_tracks=UPLOAD_BATCH_MAX_TRACKS,
+                max_bytes=UPLOAD_BATCH_MAX_BYTES,
             )
             manifest = music_manifest(state)
             if not drained_confirmed:

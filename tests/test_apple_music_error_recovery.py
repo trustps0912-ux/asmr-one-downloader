@@ -137,6 +137,7 @@ class AppleMusicErrorRecoveryTests(unittest.TestCase):
             patch.object(app, "save_state"),
             patch.object(app, "remove_music_library_track") as remove_music,
             patch.object(app, "import_files_into_music", side_effect=mock_import),
+            patch.object(app, "query_matching_shared_tracks", return_value=[]),
         ):
             app.retry_cloud_error_tracks([key], state, "asmrone")
 
@@ -174,6 +175,7 @@ class AppleMusicErrorRecoveryTests(unittest.TestCase):
         state = {"works": {}, "music_files": manifest}
         with (
             patch.object(app, "TARGET_EXPECTED", self.music),
+            patch.object(app, "query_matching_shared_tracks", return_value=[]),
             patch.object(app, "DOWNLOADS_EXPECTED", self.downloads),
             patch.object(app, "remove_music_library_track") as remove_music,
             patch.object(app, "copy_cloud_error_retry_file") as copy_retry,
@@ -586,8 +588,109 @@ class AppleMusicErrorRecoveryTests(unittest.TestCase):
         )
         self.assertIn("metadataMatches", location_script)
 
+    def test_shared_track_duplicate_blocks_import_before_adding(self):
+        matches = [{
+            "persistent_id": "SHARED-CLOUD-PID",
+            "cloud_status": "uploaded",
+            "class": "shared track",
+            "artist": "Test Artist",
+            "duration": 34.5,
+            "identity_status": "matched",
+        }]
+        with (
+            patch.object(app, "query_matching_shared_tracks", return_value=matches),
+            patch.object(app, "run_osascript") as run_osascript,
+        ):
+            with self.assertRaises(app.SharedTrackDuplicateDetected) as raised:
+                app.import_one_file_into_music(self.key)
+        self.assertEqual(raised.exception.matches, matches)
+        run_osascript.assert_not_called()
+
+    def test_cloud_error_retry_is_paused_when_matching_shared_track_exists(self):
+        record = self._record()
+        manifest = {self.key: record}
+        state = {"music_files": manifest, "works": {}}
+        matches = [{
+            "persistent_id": "SHARED-CLOUD-PID",
+            "cloud_status": "uploaded",
+            "class": "shared track",
+            "artist": "Test Artist",
+            "duration": 34.5,
+            "identity_status": "matched",
+        }]
+        with (
+            patch.object(app, "query_matching_shared_tracks", return_value=matches),
+            patch.object(app, "MUSIC_MANIFEST_FILE", self.root / "manifest.json"),
+            patch.object(app, "atomic_write_json"),
+            patch.object(app, "save_state"),
+            patch.object(app, "copy_cloud_error_retry_file") as copy_retry,
+            patch.object(app, "remove_music_library_track") as remove_music,
+            patch.object(app, "import_files_into_music") as import_files,
+        ):
+            changed = app.retry_cloud_error_tracks([self.key], state, "asmrone")
+
+        self.assertTrue(changed)
+        self.assertTrue(record["manual_review_required"])
+        self.assertTrue(record["shared_track_duplicate"])
+        self.assertEqual(record["shared_track_matches"], matches)
+        self.assertTrue(record["deferred_upload_pending"])
+        self.assertTrue(self.source.is_file())
+        copy_retry.assert_not_called()
+        remove_music.assert_not_called()
+        import_files.assert_not_called()
+
+    def test_shared_track_isolation_disables_retry_resume_without_discarding_copy(self):
+        record = self._record(
+            retry_copy_pending=True,
+            retry_copy_path=str(self.work / "001 track [Apple Music 重试 1].m4a"),
+            retry_copy_sha256="kept-for-manual-check",
+        )
+        app.mark_shared_track_manual_review(
+            self.key,
+            record,
+            reason="shared track already exists",
+            matches=[{"persistent_id": "SHARED-PID", "class": "shared track"}],
+        )
+        self.assertTrue(record["manual_review_required"])
+        self.assertFalse(record["retry_copy_pending"])
+        self.assertEqual(record["retry_copy_path"], str(self.work / "001 track [Apple Music 重试 1].m4a"))
+        self.assertEqual(record["retry_copy_sha256"], "kept-for-manual-check")
+        self.assertTrue(self.source.is_file())
+
+    def test_shared_track_probe_covers_library_track_classes_and_strict_identity(self):
+        script = app.SHARED_TRACK_MATCH_APPLESCRIPT
+        self.assertIn("every track of library playlist 1", script)
+        self.assertIn('classText is "shared track"', script)
+        self.assertIn("candidateArtist is expectedArtist", script)
+        self.assertIn("durationDelta is less than or equal to 1", script)
+
+    def test_remove_error_fallback_checks_persistent_id_across_all_track_classes(self):
+        record = self._record()
+        with (
+            patch.object(app, "query_matching_shared_tracks", return_value=[]),
+            patch.object(app, "run_osascript", side_effect=RuntimeError("Music refused removal")),
+            patch.object(app, "query_cloud_statuses", return_value={"OLD-PID-0001": "uploaded"}),
+            patch.object(app, "query_tracks_by_location") as path_query,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "仍能找到 Persistent ID"):
+                app.remove_music_library_track(self.key, record)
+        path_query.assert_not_called()
+
+    def test_successful_release_is_logged_by_the_unlink_helper_only(self):
+        source = Path(app.__file__).read_text(encoding="utf-8")
+        self.assertEqual(
+            source.count('logging.info("已释放单首确认上传的本地音轨：%s", resolved)'),
+            1,
+        )
+        self.assertNotIn(
+            'logging.info("已释放单首确认上传的本地音轨：%s", key)',
+            source,
+        )
+
     def test_delete_apple_script_verifies_pid_track_actual_path_before_deleting(self):
         script = app.REMOVE_MUSIC_TRACK_APPLESCRIPT
+        self.assertIn("every track of library playlist 1", script)
+        self.assertIn('trackClass is not "file track"', script)
         self.assertIn("Persistent ID is not unique", script)
         self.assertIn("set thisTrack to item 1 of targetTracks", script)
         self.assertIn("set actualPath to POSIX path of trackLocation", script)

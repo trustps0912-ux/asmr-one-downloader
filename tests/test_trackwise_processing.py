@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from contextlib import ExitStack
 from unittest.mock import Mock, patch
 import sys
 
@@ -197,31 +198,6 @@ class TrackwiseProcessingTests(unittest.TestCase):
             self.assertTrue(app.resume_aria2_track_task(rpc, current))
         rpc.call.assert_called_once_with("aria2.unpause", ["current-gid"])
 
-    def test_single_track_upload_gate_imports_only_one_path_and_restarts_music(self):
-        track = self.root / "RJ123456" / "01.m4a"
-        track.parent.mkdir()
-        track.write_bytes(b"audio")
-        state = {"music_files": {}, "works": {}}
-        manifest = state["music_files"]
-
-        with (
-            patch.object(app, "ensure_apple_music_running") as start,
-            patch.object(app, "import_files_into_music") as import_files,
-            patch.object(app, "wait_until_uploaded_and_release") as wait,
-            patch.object(app, "music_manifest", return_value=manifest),
-            patch.object(app, "batch_track_confirmed_and_released", return_value=True),
-            patch.object(app, "restart_apple_music_after_batch") as restart,
-        ):
-            self.assertTrue(
-                app.import_and_release_one_track(track, manifest, state, "asmrone")
-            )
-
-        start.assert_called_once_with()
-        import_files.assert_called_once_with([track], manifest, state)
-        wait.assert_called_once_with(state, "asmrone")
-        restart.assert_called_once_with()
-
-
     def test_invalid_one_track_recover_manifest_is_refreshed_to_full_list(self):
         work_dir = self.staging / "RJ246810"
         work_dir.mkdir()
@@ -352,17 +328,18 @@ class TrackwiseProcessingTests(unittest.TestCase):
             source.unlink()
             return 1, 0
 
-        def fake_import_release(path, manifest, _state, _asmrone):
-            key = str(path.resolve())
-            manifest[key] = {
-                "persistent_id": "track-one",
-                "cloud_status": "uploaded",
-                "local_removed": True,
-                "done": True,
-            }
-            path.unlink()
-            imported.append(path)
-            return True
+        def fake_import_batch(paths, manifest, _state, _asmrone, **_limits):
+            for path in paths:
+                key = str(path.resolve())
+                manifest[key] = {
+                    "persistent_id": path.stem,
+                    "cloud_status": "uploaded",
+                    "local_removed": True,
+                    "done": True,
+                }
+                path.unlink()
+                imported.append(path)
+            return 1, True
 
         with (
             patch.object(app, "TARGET_EXPECTED", target),
@@ -380,7 +357,7 @@ class TrackwiseProcessingTests(unittest.TestCase):
             patch.object(app, "download_original_cover", return_value=stage_work / ".asmrone-main-cover.jpg"),
             patch.object(app, "apply_audio_metadata_and_cover", side_effect=fake_convert),
             patch.object(app, "finalize_converted_sources"),
-            patch.object(app, "import_and_release_one_track", side_effect=fake_import_release),
+            patch.object(app, "import_and_release_upload_batches", side_effect=fake_import_batch),
             patch.object(
                 app, "batch_track_confirmed_and_released",
                 side_effect=lambda path, manifest: bool(
@@ -417,12 +394,110 @@ class TrackwiseProcessingTests(unittest.TestCase):
         self.assertFalse(second_source.exists())
         download.assert_called_once()
         self.assertEqual(download.call_args.args[-2]["path"], "01.wav")
-        snapshot.assert_called_once()
+        self.assertEqual(snapshot.call_count, 2)
         self.assertEqual(
             state["works"]["123456"]["trackwise_tracks"]["01.wav"]["completed"],
             True,
         )
 
+
+
+    def test_trackwise_prepares_multiple_tracks_then_uploads_one_configured_batch(self):
+        target = self.root / "Music" / "asmr"
+        target.mkdir(parents=True, exist_ok=True)
+        stage_work = self.staging / "RJ654321"
+        stage_work.mkdir()
+        first_source = stage_work / "01.wav"
+        first_source.write_bytes(b"first-source")
+
+        selected = [
+            {"path": "01.wav", "title": "Track 1"},
+            {"path": "02.wav", "title": "Track 2"},
+        ]
+        work = {"title": "Album", "source_id": "RJ654321"}
+        state = {
+            "works": {"654321": {"phase": "new"}},
+            "music_files": {},
+        }
+        imported_batches = []
+        downloads = []
+
+        def fake_download(_asmr, _ref, stage_dir, _selected, track, _rpc):
+            path = stage_dir / track["path"]
+            path.write_bytes((track["title"] + " source").encode())
+            downloads.append(path)
+
+        def fake_convert(stage_dir, tracks, *_args, **_kwargs):
+            source = stage_dir / tracks[0]["path"]
+            output = source.with_suffix(".m4a")
+            output.write_bytes(("converted " + source.name).encode())
+            source.unlink()
+            return 1, 0
+
+        def fake_import_batch(paths, manifest, _state, _asmrone, **limits):
+            imported_batches.append([Path(path) for path in paths])
+            self.assertEqual(limits["max_tracks"], app.UPLOAD_BATCH_MAX_TRACKS)
+            self.assertEqual(limits["max_bytes"], app.UPLOAD_BATCH_MAX_BYTES)
+            for path in paths:
+                key = str(path.resolve())
+                manifest[key] = {
+                    "persistent_id": path.stem,
+                    "cloud_status": "uploaded",
+                    "local_removed": True,
+                    "done": True,
+                }
+                path.unlink()
+            return 1, True
+
+        test_patches = [
+            patch.object(app, "TARGET_EXPECTED", target),
+            patch.object(app, "STAGING_EXPECTED", self.staging),
+            patch.object(app, "DOWNLOADS_EXPECTED", self.root / "Downloads"),
+            patch.object(app, "fetch_work", return_value=(work, selected)),
+            patch.object(app, "select_audio_tracks", return_value=selected),
+            patch.object(app, "get_meta_values", return_value=("Album", ["Artist"])),
+            patch.object(app, "build_comment_additions", return_value=([], [])),
+            patch.object(app, "composer_tag_text", return_value=None),
+            patch.object(app, "genre_from_age_category", return_value="General"),
+            patch.object(app, "ensure_trackwise_recover_manifest"),
+            patch.object(app, "aria2_tasks_for_paths", return_value={}),
+            patch.object(app, "download_and_verify_single_track", side_effect=fake_download),
+            patch.object(app, "download_original_cover", return_value=stage_work / ".cover.jpg"),
+            patch.object(app, "apply_audio_metadata_and_cover", side_effect=fake_convert),
+            patch.object(app, "finalize_converted_sources"),
+            patch.object(app, "import_and_release_upload_batches", side_effect=fake_import_batch),
+            patch.object(app, "batch_track_confirmed_and_released", side_effect=lambda p, m: bool(m.get(str(p.resolve()), {}).get("done"))),
+            patch.object(app, "storage_pressure_snapshot", return_value=(0, app.MIN_FREE_DISK_BYTES + 1, app.LIMIT_BYTES - 1)),
+            patch.object(app, "rate_cloud_star_only"),
+            patch.object(app, "mark_one_as_listened"),
+            patch.object(app, "finalize_ready_work_removals"),
+            patch.object(app, "read_bearer_token", return_value="test-token"),
+            patch.object(app, "save_state"),
+        ]
+        with ExitStack() as stack:
+            for test_patch in test_patches:
+                stack.enter_context(test_patch)
+            result = app.process_trackwise_work(
+                {"id": 654321},
+                asmr="asmr",
+                asmrone="asmrone",
+                rpc=Mock(),
+                manager_cfg={},
+                target=target,
+                staging=self.staging,
+                state=state,
+                username="user",
+                api_base="https://example.invalid/api/",
+            )
+
+        self.assertTrue(result)
+        self.assertEqual(len(downloads), 2)  # Each track is still individually downloaded/verified.
+        self.assertEqual(len(imported_batches), 1)
+        self.assertEqual([p.name for p in imported_batches[0]], ["01.m4a", "02.m4a"])
+        track_rows = state["works"]["654321"]["trackwise_tracks"]
+        self.assertTrue(track_rows["01.wav"]["completed"])
+        self.assertTrue(track_rows["02.wav"]["completed"])
+        self.assertEqual(state["works"]["654321"]["phase"], "rated")
 
 
 if __name__ == "__main__":

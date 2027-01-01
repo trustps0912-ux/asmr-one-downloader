@@ -303,6 +303,7 @@ class DownloadRecoveryTests(unittest.TestCase):
             with (
                 patch.object(app, "TARGET_EXPECTED", root),
                 patch.object(app, "run_osascript", run_script),
+                patch.object(app, "query_matching_shared_tracks", return_value=[]),
                 patch.object(app, "query_tracks_by_location", return_value={key: []}) as lookup,
                 patch.object(app, "MUSIC_IMPORT_MAX_ATTEMPTS", 3),
                 patch.object(app, "MUSIC_IMPORT_RETRY_DELAYS_SECONDS", (0, 0)),
@@ -343,6 +344,7 @@ class DownloadRecoveryTests(unittest.TestCase):
             with (
                 patch.object(app, "TARGET_EXPECTED", root),
                 patch.object(app, "run_osascript", run_script),
+                patch.object(app, "query_matching_shared_tracks", return_value=[]),
                 patch.object(app, "query_tracks_by_location", return_value={first_key: [], second_key: []}),
                 patch.object(app, "MUSIC_IMPORT_MAX_ATTEMPTS", 2),
                 patch.object(app, "MUSIC_IMPORT_RETRY_DELAYS_SECONDS", (0,)),
@@ -378,6 +380,7 @@ class DownloadRecoveryTests(unittest.TestCase):
             with (
                 patch.object(app, "TARGET_EXPECTED", root),
                 patch.object(app, "run_osascript", run_script),
+                patch.object(app, "query_matching_shared_tracks", return_value=[]),
                 patch.object(
                     app, "query_tracks_by_location",
                     return_value={key: [("MUSICPID-COPIED", "uploaded")]},
@@ -404,6 +407,7 @@ class DownloadRecoveryTests(unittest.TestCase):
             with (
                 patch.object(app, "TARGET_EXPECTED", root),
                 patch.object(app, "run_osascript", run_script),
+                patch.object(app, "query_matching_shared_tracks", return_value=[]),
                 patch.object(
                     app, "query_tracks_by_location",
                     return_value={key: [("", "metadata-ambiguous:2")]},
