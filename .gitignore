@@ -1,5 +1,9 @@
-# Local account configuration
+# User-specific configuration and credentials
 config.py
+.env
+.env.*
+*.token
+*.cookie
 
 # Python
 .venv/
@@ -7,7 +11,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 
-# Runtime state, logs, downloads and temporary files
+# Runtime data, logs, state, and media
 .update-backups/
 *.log
 *.tmp
@@ -17,6 +21,13 @@ state/
 logs/
 downloads/
 staging/
+*.wav
+*.flac
+*.m4a
+*.mp3
+*.aac
+*.opus
+*.ogg
 
 # macOS
 .DS_Store

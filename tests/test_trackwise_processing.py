@@ -19,25 +19,20 @@ class TrackwiseProcessingTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
-        self.staging = self.root / "Music" / "asmr" / ".asmr-staging"
+        self.target = self.root / "Music" / "asmr"
+        self.target.mkdir(parents=True)
+        self.staging = self.root / "legacy-global-staging"
         self.staging.mkdir(parents=True)
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_capacity_threshold_blocks_starting_the_next_track(self):
-        self.assertTrue(
-            app.should_pause_next_track_start(
-                app.STAGING_LIMIT_BYTES,
-                app.MIN_FREE_DISK_BYTES * 2,
-                app.LIMIT_BYTES - 1,
-            )
-        )
+    def test_large_per_work_temp_does_not_block_next_track_below_shared_limit(self):
         self.assertFalse(
             app.should_pause_next_track_start(
-                app.STAGING_LIMIT_BYTES - 1,
-                app.MIN_FREE_DISK_BYTES,
-                app.LIMIT_BYTES - 1,
+                8_292_000_000,
+                29_051_000_000,
+                8_827_000_000,
             )
         )
 
@@ -140,6 +135,7 @@ class TrackwiseProcessingTests(unittest.TestCase):
     def test_trackwise_work_phase_is_resumable_even_when_conversion_is_disallowed(self):
         work_dir = self.staging / "RJ123456"
         work_dir.mkdir()
+        (work_dir / ".recover").write_text("[]", encoding="utf-8")
         items = [{"id": 123456}]
         state = {
             "works": {
@@ -302,11 +298,10 @@ class TrackwiseProcessingTests(unittest.TestCase):
 
 
 
-    def test_current_staged_track_finishes_over_quota_before_next_track_starts(self):
-        target = self.root / "Music" / "asmr"
-        target.mkdir(parents=True, exist_ok=True)
-        stage_work = self.staging / "RJ123456"
-        stage_work.mkdir()
+    def test_current_track_finishes_before_shared_capacity_blocks_next_track(self):
+        target = self.target
+        stage_work = target / "RJ123456" / ".asmr-staging"
+        stage_work.mkdir(parents=True)
         first_source = stage_work / "01.wav"
         first_source.write_bytes(b"first-track")
         second_source = stage_work / "02.wav"
@@ -321,9 +316,22 @@ class TrackwiseProcessingTests(unittest.TestCase):
         }
         imported = []
 
-        def fake_convert(stage_dir, tracks, *_args, **_kwargs):
-            source = stage_dir / tracks[0]["path"]
-            output = source.with_suffix(".m4a")
+        def fake_download(_asmr, _ref, _work_dir, _selected, track, _rpc, *, download_dir=None, canonical_path=None):
+            download_path = (download_dir or _work_dir) / track["path"]
+            canonical = canonical_path or (_work_dir / track["path"])
+            if download_path.exists() and download_path.resolve() != canonical.resolve():
+                canonical.parent.mkdir(parents=True, exist_ok=True)
+                download_path.replace(canonical)
+            elif not canonical.exists():
+                canonical.parent.mkdir(parents=True, exist_ok=True)
+                canonical.write_bytes(b"verified-first-track")
+            return canonical
+
+        def fake_convert(source_root, tracks, *_args, **kwargs):
+            source = source_root / tracks[0]["path"]
+            output_root = kwargs["output_dir"]
+            output = (output_root / tracks[0]["path"]).with_suffix(".m4a")
+            output.parent.mkdir(parents=True, exist_ok=True)
             output.write_bytes(b"converted-track")
             source.unlink()
             return 1, 0
@@ -353,7 +361,7 @@ class TrackwiseProcessingTests(unittest.TestCase):
             patch.object(app, "genre_from_age_category", return_value="General"),
             patch.object(app, "ensure_trackwise_recover_manifest"),
             patch.object(app, "aria2_tasks_for_paths", return_value={}),
-            patch.object(app, "download_and_verify_single_track") as download,
+            patch.object(app, "download_and_verify_single_track", side_effect=fake_download) as download,
             patch.object(app, "download_original_cover", return_value=stage_work / ".asmrone-main-cover.jpg"),
             patch.object(app, "apply_audio_metadata_and_cover", side_effect=fake_convert),
             patch.object(app, "finalize_converted_sources"),
@@ -367,9 +375,9 @@ class TrackwiseProcessingTests(unittest.TestCase):
             patch.object(
                 app, "storage_pressure_snapshot",
                 return_value=(
-                    app.STAGING_LIMIT_BYTES + 1,
+                    8_292_000_000,
                     app.MIN_FREE_DISK_BYTES + 1,
-                    app.LIMIT_BYTES - 1,
+                    app.LIMIT_BYTES,
                 ),
             ) as snapshot,
             patch.object(app, "save_state"),
@@ -394,6 +402,14 @@ class TrackwiseProcessingTests(unittest.TestCase):
         self.assertFalse(second_source.exists())
         download.assert_called_once()
         self.assertEqual(download.call_args.args[-2]["path"], "01.wav")
+        self.assertEqual(
+            download.call_args.kwargs["download_dir"],
+            stage_work,
+        )
+        self.assertEqual(
+            download.call_args.kwargs["canonical_path"],
+            target / "RJ123456" / "01.wav",
+        )
         self.assertEqual(snapshot.call_count, 2)
         self.assertEqual(
             state["works"]["123456"]["trackwise_tracks"]["01.wav"]["completed"],
@@ -402,11 +418,55 @@ class TrackwiseProcessingTests(unittest.TestCase):
 
 
 
+    def test_new_download_is_written_to_formal_work_directory_not_temporary_staging(self):
+        target = self.root / "Music" / "asmr"
+        work_dir = target / "RJ123456"
+        stage_dir = work_dir / ".asmr-staging"
+        work_dir.mkdir(parents=True)
+        stage_dir.mkdir(parents=True)
+        track = {"path": "01.wav"}
+        selected = [track]
+        rpc = Mock()
+
+        def submit(_rpc, _url, target_path):
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_bytes(b"downloaded-audio")
+            return "gid-formal", "submitted"
+
+        with (
+            patch.object(app, "pause_other_staging_aria2_tasks"),
+            patch.object(app, "wait_existing_single_track_task", return_value=False),
+            patch.object(app, "refresh_recovery_metadata", return_value=(True, "refreshed")) as refresh,
+            patch.object(app, "recovery_url_map", return_value={"01.wav": "https://example.invalid/01"}),
+            patch.object(app, "aria2_probe_url", return_value=(True, "available")),
+            patch.object(app, "submit_resumed_audio", side_effect=submit) as submit_download,
+            patch.object(app, "wait_aria2_paths"),
+            patch.object(app, "check_single_track_with_asmr", return_value=(True, "verified")),
+            patch.object(app, "DOWNLOAD_RESOURCE_PROBE_ATTEMPTS", 1),
+        ):
+            result = app.download_and_verify_single_track(
+                "asmr",
+                "RJ123456",
+                work_dir,
+                selected,
+                track,
+                rpc,
+                download_dir=work_dir,
+                canonical_path=work_dir / "01.wav",
+            )
+
+        self.assertEqual(result, work_dir / "01.wav")
+        self.assertTrue((work_dir / "01.wav").is_file())
+        self.assertFalse((stage_dir / "01.wav").exists())
+        self.assertFalse((target / ".asmr-staging").exists())
+        self.assertEqual(submit_download.call_args.args[2], work_dir / "01.wav")
+        refresh.assert_called_once_with("asmr", "RJ123456", work_dir, selected)
+
     def test_trackwise_prepares_multiple_tracks_then_uploads_one_configured_batch(self):
         target = self.root / "Music" / "asmr"
         target.mkdir(parents=True, exist_ok=True)
-        stage_work = self.staging / "RJ654321"
-        stage_work.mkdir()
+        stage_work = target / "RJ654321" / ".asmr-staging"
+        stage_work.mkdir(parents=True)
         first_source = stage_work / "01.wav"
         first_source.write_bytes(b"first-source")
 
@@ -422,14 +482,23 @@ class TrackwiseProcessingTests(unittest.TestCase):
         imported_batches = []
         downloads = []
 
-        def fake_download(_asmr, _ref, stage_dir, _selected, track, _rpc):
-            path = stage_dir / track["path"]
-            path.write_bytes((track["title"] + " source").encode())
-            downloads.append(path)
+        def fake_download(_asmr, _ref, work_dir, _selected, track, _rpc, *, download_dir=None, canonical_path=None):
+            download_path = (download_dir or work_dir) / track["path"]
+            canonical = canonical_path or (work_dir / track["path"])
+            if download_path.exists() and download_path.resolve() != canonical.resolve():
+                canonical.parent.mkdir(parents=True, exist_ok=True)
+                download_path.replace(canonical)
+            elif not canonical.exists():
+                canonical.parent.mkdir(parents=True, exist_ok=True)
+                canonical.write_bytes((track["title"] + " source").encode())
+            downloads.append(canonical)
+            return canonical
 
-        def fake_convert(stage_dir, tracks, *_args, **_kwargs):
-            source = stage_dir / tracks[0]["path"]
-            output = source.with_suffix(".m4a")
+        def fake_convert(source_root, tracks, *_args, **kwargs):
+            source = source_root / tracks[0]["path"]
+            output_root = kwargs["output_dir"]
+            output = (output_root / tracks[0]["path"]).with_suffix(".m4a")
+            output.parent.mkdir(parents=True, exist_ok=True)
             output.write_bytes(("converted " + source.name).encode())
             source.unlink()
             return 1, 0
@@ -492,12 +561,29 @@ class TrackwiseProcessingTests(unittest.TestCase):
 
         self.assertTrue(result)
         self.assertEqual(len(downloads), 2)  # Each track is still individually downloaded/verified.
+        self.assertTrue(all(path.is_relative_to(target / "RJ654321") for path in downloads))
         self.assertEqual(len(imported_batches), 1)
         self.assertEqual([p.name for p in imported_batches[0]], ["01.m4a", "02.m4a"])
         track_rows = state["works"]["654321"]["trackwise_tracks"]
         self.assertTrue(track_rows["01.wav"]["completed"])
         self.assertTrue(track_rows["02.wav"]["completed"])
         self.assertEqual(state["works"]["654321"]["phase"], "rated")
+
+    def test_old_global_stage_is_migrated_then_trackwise_uses_per_work_hidden_path(self):
+        old_root = self.staging
+        old_work = old_root / "RJ123456"
+        old_work.mkdir(parents=True)
+        (old_work / "01.wav").write_bytes(b"legacy-source")
+        (old_work / ".recover").write_text("[]", encoding="utf-8")
+
+        migrated = app.migrate_legacy_staging_workdirs([old_root], self.target)
+
+        per_work = self.target / "RJ123456" / ".asmr-staging"
+        self.assertEqual(migrated, [per_work])
+        self.assertTrue((per_work / "01.wav").is_file())
+        self.assertTrue((per_work / ".recover").is_file())
+        self.assertFalse(old_root.exists())
+
 
 
 if __name__ == "__main__":

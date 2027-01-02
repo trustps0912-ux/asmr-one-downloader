@@ -1,17 +1,13 @@
 # Security Policy
 
-## Sensitive information
+Never commit:
+- ASMR.one usernames, passwords, tokens, cookies, token caches or private account metadata
+- Real Marked playlist IDs
+- aria2 RPC secrets or private ASMRManager / asmrone config files
+- Personal absolute paths, logs, state manifests or recovery databases
+- Downloaded audio, cover caches, temporary media or private backups
+- Local `config.py`
 
-Never commit any of the following:
+Keep account data in the gitignored local `config.py` and external CLI configuration directories. If a credential is exposed in Git history, rotate/revoke it first; deleting it in a later commit does not erase the historical value.
 
-- ASMR.one usernames, passwords, access tokens, cookies, or token-cache files
-- Marked playlist IDs or private account metadata
-- aria2 RPC secrets or configuration files containing them
-- Local absolute paths that identify a person or machine
-- State manifests, logs, downloaded audio, covers, or personal backups
-
-Keep real values in the local, gitignored `config.py` and the external CLI configuration directories.
-
-## Reporting
-
-For a suspected credential exposure, revoke or rotate the affected credential first. Then report the affected commit/path to the repository maintainer privately. Removing a secret in a later commit does not remove it from Git history.
+For suspected exposure, privately report the affected path and commit to the maintainer after securing the credential.
