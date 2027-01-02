@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""ASMR.one Marked batch automation with Apple Music cloud-sync monitoring.
+"""Persistent ASMR.one Marked → Apple Music automation.
 
-Downloads complete works in Marked order until the configurable local batch cap,
-imports the batch into Apple Music, and releases confirmed tracks individually.
-Tracks in normal pending/uploading states are queried until Apple Music confirms Uploaded/Matched.
-Terminal errors and stale persistent IDs are reconciled once by exact local path; unresolved
-tracks are isolated for manual review while their local files and Marked entries are retained.
-They do not block unrelated works. Fully uploaded work folders are then finalized.
+The normal no-argument entrypoint is supervised and stays alive across empty queues,
+recoverable failures, and incomplete batches. Unknown/pending cloud states are polled
+until confirmed; only explicit terminal track errors may isolate one track for review.
+Local files and durable state are preserved until upload confirmation.
 """
 from __future__ import annotations
 
@@ -54,7 +52,9 @@ LOG_FILE = LOG_DIR / "ASMRMarkedAutomation.log"
 BATCH_LOG_FILE = LOG_DIR / "ASMRMarkedBatch.log"
 LOCK_FILE = STATE_DIR / "run.lock"
 TARGET_EXPECTED = Path(USER_CONFIG.TARGET_PATH).expanduser()
-LEGACY_STAGING_CONFIGURED = Path(USER_CONFIG.STAGING_PATH).expanduser()
+LEGACY_STAGING_CONFIGURED = Path(
+    getattr(USER_CONFIG, "STAGING_PATH", TARGET_EXPECTED / ".asmr-staging")
+).expanduser()
 STAGING_EXPECTED = TARGET_EXPECTED / ".asmr-staging"
 LEGACY_STAGING_PATHS = tuple(dict.fromkeys((
     LEGACY_STAGING_CONFIGURED,
@@ -66,11 +66,6 @@ PLAYLIST_ID = str(USER_CONFIG.PLAYLIST_ID)
 PLAYLIST_NAME = str(USER_CONFIG.PLAYLIST_NAME)
 RATING = int(USER_CONFIG.CLOUD_RATING)
 LIMIT_BYTES = int(float(USER_CONFIG.CAPACITY_LIMIT_GB) * 1_000_000_000)
-# Staging is nested inside TARGET_EXPECTED and shares the same total capacity.
-STAGING_LIMIT_RATIO = float(getattr(USER_CONFIG, "STAGING_LIMIT_RATIO", 0.20))
-if not 0 < STAGING_LIMIT_RATIO <= 1:
-    raise SystemExit("config.py STAGING_LIMIT_RATIO 必须大于 0 且不超过 1（例如 0.20 表示 20%）。")
-STAGING_LIMIT_BYTES = max(1, int(LIMIT_BYTES * STAGING_LIMIT_RATIO))
 MIN_FREE_DISK_GB = max(1.0, float(getattr(USER_CONFIG, "MIN_FREE_DISK_GB", 8)))
 MIN_FREE_DISK_BYTES = int(MIN_FREE_DISK_GB * 1_000_000_000)
 APPLE_SYNC_FILE_LIMIT_MB = float(getattr(USER_CONFIG, "APPLE_SYNC_FILE_LIMIT_MB", 2048))
@@ -105,10 +100,11 @@ UPLOAD_BATCH_MAX_TRACKS = max(1, int(getattr(USER_CONFIG, "APPLE_MUSIC_UPLOAD_BA
 UPLOAD_BATCH_MAX_BYTES = max(
     1, int(float(getattr(USER_CONFIG, "APPLE_MUSIC_UPLOAD_BATCH_MAX_GB", 2)) * 1_000_000_000)
 )
-# Quit requests are monitored so the cloud-upload confirmation can be safely dismissed.
+# Quit only after the library's local file tracks show a stable cloud-idle window.
 MUSIC_APP_QUIT_TIMEOUT_SECONDS = 30
-MUSIC_APP_UI_SCRIPT_TIMEOUT_SECONDS = 10
-MUSIC_CLOUD_UPLOAD_QUIT_RETRY_DELAY_SECONDS = max(UPLOAD_POLL_SECONDS, 120)
+MUSIC_CLOUD_IDLE_POLL_SECONDS = max(UPLOAD_POLL_SECONDS, 120)
+MUSIC_CLOUD_IDLE_REQUIRED_SAMPLES = 3
+MUSIC_CLOUD_IDLE_QUERY_TIMEOUT_SECONDS = 180
 MUSIC_APP_START_TIMEOUT_SECONDS = 60
 MUSIC_APP_START_RETRY_ATTEMPTS = 5
 MUSIC_APP_READY_POLL_SECONDS = 2
@@ -116,7 +112,10 @@ MUSIC_APP_READY_PROBE_TIMEOUT_SECONDS = 10
 MUSIC_STATUS_QUERY_RECOVERY_ATTEMPTS = 5
 MUSIC_STATUS_QUERY_RECOVERY_DELAY_SECONDS = 2
 APPLE_MUSIC_ERROR_RETRY_ATTEMPTS = 3
-UPLOAD_STATUS_STALL_TIMEOUT_SECONDS = 60 * 60
+UPLOAD_STATUS_STALL_TIMEOUT_SECONDS = 60 * 60  # advisory log interval only; never a stop condition
+AUTOMATION_SUPERVISOR_IDLE_POLL_SECONDS = 60
+AUTOMATION_SUPERVISOR_RETRY_BASE_SECONDS = 15
+AUTOMATION_SUPERVISOR_RETRY_MAX_SECONDS = 300
 APPLE_SYNC_ERROR_GRACE_MINUTES = max(1.0, float(getattr(USER_CONFIG, "APPLE_SYNC_ERROR_GRACE_MINUTES", 15)))
 APPLE_SYNC_ERROR_GRACE_SECONDS = int(APPLE_SYNC_ERROR_GRACE_MINUTES * 60)
 
@@ -224,27 +223,10 @@ def final_audio_relative_path(track: dict[str, Any]) -> Path:
 
 # Defaults are also shown in the config.py example delivered with this script.
 # "name" is the literal text appended to the Apple Music Comment field.
-DEFAULT_COMMENT_TAG_RULES: dict[str, dict[str, Any]] = {
-    "安眠用": {
-        "title_contains": [
-            "フォーリーサウンド",
-            "勃起しながら寝れる",
-            "安眠特化",
-            "睡眠導入",
-            "睡眠音声",
-            "添い寝",
-            "快眠ASMR",
-        ],
-        "artist_contains": ["園宮さつき"],
-        "circle_contains": [],
-    },
-    "多人": {
-        "multiple_artists": True,
-        "title_contains": [],
-        "artist_contains": [],
-        "circle_contains": [],
-    },
-}
+# Public builds omit private annotation matching rules.
+# Add personal rules only in the local, gitignored config.py.
+DEFAULT_COMMENT_TAG_RULES: dict[str, dict[str, Any]] = {}
+
 COMMENT_TAG_RULES = getattr(USER_CONFIG, "COMMENT_TAG_RULES", DEFAULT_COMMENT_TAG_RULES)
 COMMENT_APPEND_CIRCLE_NAMES = bool(getattr(USER_CONFIG, "COMMENT_APPEND_CIRCLE_NAMES", True))
 COMMENT_APPEND_SOURCE_REFERENCE = bool(getattr(USER_CONFIG, "COMMENT_APPEND_SOURCE_REFERENCE", True))
@@ -1519,7 +1501,7 @@ def sync_manager_download_path(
         tmp.unlink(missing_ok=True)
         raise
     logging.warning(
-        "ASMRManager download_path 已从旧暂存位置更新到新暂存位置；原配置备份：%s",
+        "ASMRManager download_path 已从暂存目录切换到正式下载目录；原配置备份：%s",
         backup,
     )
     return new_parsed
@@ -1602,31 +1584,34 @@ def total_target_bytes(target: Path) -> int:
     return directory_bytes(target)
 
 
-def storage_pressure_snapshot(staging: Path) -> tuple[int, int, int]:
-    """Return staging bytes, physical free bytes, and shared target usage."""
+def storage_pressure_snapshot(staging: Path | None = None) -> tuple[int, int, int]:
+    """Return (retired global temp bytes, physical free bytes, shared target usage)."""
+    del staging
     return (
-        directory_bytes(staging),
-        shutil.disk_usage(staging).free,
+        0,
+        shutil.disk_usage(TARGET_EXPECTED).free,
         total_target_bytes(TARGET_EXPECTED),
     )
 
 
 def should_pause_new_downloads(
-    staged_bytes: int,
+    temporary_bytes: int,
     free_bytes: int,
     shared_bytes: int | None = None,
 ) -> bool:
-    """Stop new downloads at the staging share, shared capacity, or physical disk reserve."""
+    """Stop new downloads only at the shared-capacity or physical free-space reserve."""
+    del temporary_bytes
     return (
-        staged_bytes >= STAGING_LIMIT_BYTES
-        or free_bytes < MIN_FREE_DISK_BYTES
+        free_bytes < MIN_FREE_DISK_BYTES
         or (shared_bytes is not None and shared_bytes >= LIMIT_BYTES)
     )
 
 
 def enforce_physical_disk_reserve(staging: Path, context: str) -> None:
-    """Do not interrupt current work for quota back-pressure; protect physical disk reserve."""
-    probe_path = staging if staging.exists() else staging.parent
+    """Protect the physical disk reserve using the nearest existing ancestor."""
+    probe_path = Path(staging).expanduser()
+    while not probe_path.exists() and probe_path != probe_path.parent:
+        probe_path = probe_path.parent
     free_bytes = shutil.disk_usage(probe_path).free
     if free_bytes < MIN_FREE_DISK_BYTES:
         raise DiskSpaceReserveReached(
@@ -1636,134 +1621,129 @@ def enforce_physical_disk_reserve(staging: Path, context: str) -> None:
         )
 
 
-def migrate_staging_directory(
+def is_per_work_staging_path(path: Path, target: Path | None = None) -> bool:
+    """Identify paths below <TARGET>/<RJ>/.asmr-staging."""
+    root = Path(target or TARGET_EXPECTED).expanduser().absolute()
+    candidate = Path(path).expanduser().absolute()
+    try:
+        relative = candidate.relative_to(root)
+    except ValueError:
+        return False
+    return ".asmr-staging" in relative.parts
+
+
+def work_has_recoverable_assets(work_dir: Path) -> bool:
+    """Detect actual audio, aria2 continuation, or recovery metadata in a work folder."""
+    root = Path(work_dir)
+    if root.is_symlink() or not root.is_dir():
+        return False
+    audio_suffixes = set(LEGACY_MANAGED_AUDIO_SUFFIXES)
+    for path in root.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        if (
+            path.name in {".recover", ".asmr-marked-commit.json"}
+            or path.name.endswith(".aria2")
+            or path.suffix.casefold() in audio_suffixes
+        ):
+            return True
+    return False
+
+
+def migrate_legacy_staging_workdirs(
     legacy_paths: list[Path] | tuple[Path, ...],
-    destination: Path,
-) -> Path:
-    """Move the old staging tree into TARGET without merging or overwriting data."""
-    destination = Path(destination).expanduser()
-    destination_key = destination.resolve(strict=False)
-    existing_legacy: list[Path] = []
-    seen: set[Path] = set()
+    target: Path,
+) -> list[Path]:
+    """Move old global RJ staging folders to <TARGET>/<RJ>/.asmr-staging."""
+    target_root = Path(target).expanduser()
+    roots: list[Path] = []
+    seen_roots: set[Path] = set()
     for raw_path in legacy_paths:
         candidate = Path(raw_path).expanduser()
         key = candidate.resolve(strict=False)
-        if key == destination_key or key in seen:
+        if key in seen_roots or not (candidate.exists() or candidate.is_symlink()):
             continue
-        seen.add(key)
-        if candidate.exists() or candidate.is_symlink():
-            existing_legacy.append(candidate)
+        seen_roots.add(key)
+        roots.append(candidate)
 
-    if destination.is_symlink():
-        raise RuntimeError(f"新的暂存目录是符号链接，为避免移动到非预期位置而停止：{destination}")
-    if len(existing_legacy) > 1:
-        raise RuntimeError(
-            "发现多个旧暂存目录；为避免合并时覆盖或混淆任务，全部保留并停止："
-            + "；".join(str(path) for path in existing_legacy)
-        )
-    if existing_legacy and destination.exists():
-        raise RuntimeError(
-            f"新旧暂存目录同时存在；没有覆盖或合并任何内容。旧目录：{existing_legacy[0]}；新目录：{destination}"
-        )
-    if existing_legacy:
-        source = existing_legacy[0]
+    if not roots:
+        logging.info("未发现旧全局暂存目录，无需迁移。")
+        return []
+
+    target_root.mkdir(parents=True, exist_ok=True)
+    migrated: list[Path] = []
+
+    def move_work_folder(source: Path, source_ref: str, nested_name: str | None = None) -> None:
         if source.is_symlink() or not source.is_dir():
-            raise RuntimeError(f"旧暂存路径不是普通目录；保留现场并停止：{source}")
-        destination.parent.mkdir(parents=True, exist_ok=True)
+            raise RuntimeError(f"旧暂存作品目录不是普通目录；保留现场并停止：{source}")
+        work_dir = target_root / source_ref
+        if work_dir.is_symlink() or (work_dir.exists() and not work_dir.is_dir()):
+            raise RuntimeError(f"正式作品目录不安全；未迁移旧暂存文件：{work_dir}")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        work_stage = work_dir / ".asmr-staging"
+        if work_stage.is_symlink() or (work_stage.exists() and not work_stage.is_dir()):
+            raise RuntimeError(f"逐作品临时目录不安全；未迁移旧暂存文件：{work_stage}")
+        if nested_name is None:
+            destination = work_stage
+            if destination.exists() or destination.is_symlink():
+                raise RuntimeError(
+                    f"新旧逐作品临时目录冲突；两边均保留，没有覆盖或合并：{source}；{destination}"
+                )
+            destination.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            work_stage.mkdir(parents=True, exist_ok=True)
+            destination = work_stage / nested_name
+            if destination.exists() or destination.is_symlink():
+                raise RuntimeError(
+                    f"新旧逐作品 WAV 临时目录冲突；两边均保留，没有覆盖或合并：{source}；{destination}"
+                )
+            destination.parent.mkdir(parents=True, exist_ok=True)
         if os.stat(source).st_dev != os.stat(destination.parent).st_dev:
             raise RuntimeError(
-                f"旧暂存目录与新位置不在同一文件系统，不能安全原子迁移：{source} -> {destination}"
+                f"旧暂存目录与 RJ 目录不在同一文件系统，不能安全迁移：{source} -> {destination}"
             )
         moved_bytes = directory_bytes(source)
         os.rename(source, destination)
+        migrated.append(destination)
         logging.warning(
-            "已将旧暂存目录完整迁移到共享容量目录：%s -> %s（%s bytes）；未删除或覆盖音频与状态。",
+            "旧全局暂存作品已迁入对应 RJ 隐藏目录：%s -> %s（%s bytes）；未覆盖或删除文件。",
             source, destination, moved_bytes,
         )
-    else:
-        if destination.exists() and not destination.is_dir():
-            raise RuntimeError(f"新暂存路径存在但不是目录：{destination}")
-        destination.mkdir(parents=True, exist_ok=True)
-    return destination
 
+    for root in roots:
+        if root.is_symlink() or not root.is_dir():
+            raise RuntimeError(f"旧全局暂存根目录不是普通目录；保留现场并停止：{root}")
+        entries = sorted(root.iterdir(), key=lambda value: value.name.casefold())
+        for entry in entries:
+            if entry.name == ".legacy-wav-migration":
+                continue
+            if re.fullmatch(r"(?:RJ|VJ|BJ)\d{6,}", entry.name, flags=re.IGNORECASE) and entry.is_dir() and not entry.is_symlink():
+                move_work_folder(entry, entry.name)
+            else:
+                logging.warning("旧全局暂存根目录含有无法安全归属 RJ 的项目，原样保留：%s", entry)
 
-def ensure_staging_ratio_config(config_path: Path | None = None) -> bool:
-    """Incrementally set the canonical staging path and default ratio in personal config."""
-    config_path = config_path or (PROJECT_DIR / "config.py")
-    if config_path.is_symlink() or not config_path.is_file():
-        logging.warning(
-            "无法安全更新本机 config.py；暂存比例仍按程序默认值 %.0f%% 运行。",
-            STAGING_LIMIT_RATIO * 100,
-        )
-        return False
-    try:
-        import ast
+        for entry in entries:
+            if entry.name != ".legacy-wav-migration":
+                continue
+            if entry.is_symlink() or not entry.is_dir():
+                raise RuntimeError(f"旧 WAV 转换临时目录不安全；保留现场并停止：{entry}")
+            for work_entry in sorted(entry.iterdir(), key=lambda value: value.name.casefold()):
+                if re.fullmatch(r"(?:RJ|VJ|BJ)\d{6,}", work_entry.name, flags=re.IGNORECASE) and work_entry.is_dir() and not work_entry.is_symlink():
+                    move_work_folder(work_entry, work_entry.name, ".legacy-wav-migration")
+                else:
+                    logging.warning("旧 WAV 转换暂存中存在无法归属 RJ 的条目，原样保留：%s", work_entry)
+            try:
+                entry.rmdir()
+            except OSError:
+                pass
 
-        original = config_path.read_text(encoding="utf-8")
-        tree = ast.parse(original)
-        already_configured = any(
-            isinstance(node, (ast.Assign, ast.AnnAssign))
-            and any(
-                isinstance(target, ast.Name) and target.id == "STAGING_LIMIT_RATIO"
-                for target in (
-                    node.targets if isinstance(node, ast.Assign) else [node.target]
-                )
-            )
-            for node in tree.body
-        )
-        canonical_staging_line = 'STAGING_PATH = str(Path(TARGET_PATH) / ".asmr-staging")'
-        needs_staging_path = not any(
-            line.strip() == canonical_staging_line
-            for line in original.splitlines()
-        )
-        needs_ratio = not already_configured
-        if not needs_staging_path and not needs_ratio:
-            return True
-
-        backup = config_path.with_name(
-            config_path.name + ".backup-staging-layout-" + time.strftime("%Y%m%d-%H%M%S")
-        )
-        if backup.exists():
-            backup = config_path.with_name(
-                config_path.name + ".backup-staging-layout-" + str(time.time_ns())
-            )
-        temporary = config_path.with_name(config_path.name + ".staging-layout.tmp")
-        if temporary.exists():
-            logging.warning("发现已有 config.py 临时文件，未修改个人配置：%s", temporary)
-            return False
-        shutil.copy2(config_path, backup)
-
-        additions: list[str] = []
-        if needs_staging_path:
-            additions.extend([
-                "# 暂存区迁入正式目录，共享容量由 TARGET_PATH 统一统计。",
-                canonical_staging_line,
-            ])
-        if needs_ratio:
-            additions.extend([
-                "# 暂存区最多占正式目录共享容量的比例；0.20 = 20%。",
-                "STAGING_LIMIT_RATIO = 0.20",
-            ])
-        updated = original.rstrip() + "\n\n" + "\n".join(additions) + "\n"
-        ast.parse(updated)
         try:
-            temporary.write_text(updated, encoding="utf-8")
-            temporary.chmod(config_path.stat().st_mode & 0o777)
-            os.replace(temporary, config_path)
-        except Exception:
-            temporary.unlink(missing_ok=True)
-            raise
-        logging.info(
-            "已在本机 config.py 增量更新暂存路径/比例；原配置备份：%s",
-            backup,
-        )
-        return True
-    except OSError as exc:
-        logging.warning(
-            "无法向本机 config.py 增量更新暂存设置；保留现状并继续按程序默认值运行：%s",
-            exc,
-        )
-        return False
+            root.rmdir()
+            logging.info("旧全局暂存根目录已空并移除：%s", root)
+        except OSError:
+            logging.warning("旧全局暂存根目录仍含有无法安全归属的项目，原样保留：%s", root)
+    return migrated
+
 
 def ready_staged_work_items(
     items: list[dict[str, Any]],
@@ -1771,8 +1751,10 @@ def ready_staged_work_items(
     staging: Path,
     *,
     allow_conversion: bool,
+    target: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Return staged works that need no audio download; conversion requires disk headroom."""
+    """Return queue works with an existing formal or legacy staging folder that can safely resume."""
+    target_root = target or TARGET_EXPECTED
     works = state.get("works", {}) if isinstance(state, dict) else {}
     ready: list[dict[str, Any]] = []
     for item in items:
@@ -1783,15 +1765,16 @@ def ready_staged_work_items(
         phase = str(record.get("phase") or "")
         safe_phases = {"converted", "tagged", "trackwise"}
         if allow_conversion:
-            # Only staged works with an existing directory may resume under pressure.
-            # This never adds a new work to the queue.
-            safe_phases.update({"new", "downloaded", "verified", "tagging"})
+            safe_phases.update({"new", "downloading", "downloaded", "verified", "tagging"})
         if phase not in safe_phases:
             continue
         source_ref = str(record.get("source_ref") or "")
         if not re.fullmatch(r"(?:RJ|VJ|BJ)\d{6,}", source_ref, flags=re.IGNORECASE):
             continue
-        if (staging / source_ref).is_dir():
+        if (
+            work_has_recoverable_assets(target_root / source_ref)
+            or work_has_recoverable_assets(staging / source_ref)
+        ):
             ready.append(item)
     return ready
 
@@ -2531,6 +2514,7 @@ def apply_audio_metadata_and_cover(
     *,
     track_number_offset: int = 1,
     track_total: int | None = None,
+    output_dir: Path | None = None,
 ) -> tuple[int, int]:
     """Prepare Apple Music files: keep MP3, keep small M4A, convert other sources to M4A.
 
@@ -2538,6 +2522,8 @@ def apply_audio_metadata_and_cover(
     Lossy or unsupported ALAC round-trips fall back to AAC. Container formats
     (including AVI/MKV/MP4/MOV) have their first audio stream extracted; video is ignored.
     """
+    output_root = output_dir or stage_dir
+    output_root.mkdir(parents=True, exist_ok=True)
     try:
         from mutagen.mp4 import MP4
         from mutagen.mp3 import MP3
@@ -2568,18 +2554,30 @@ def apply_audio_metadata_and_cover(
             fail(f"选中的音轨下载后不存在，且没有可恢复的已验证输出：{source}")
         if suffix not in AUDIO_SUPPORTED_SUFFIXES:
             fail(f"选中的音轨扩展名不在 config.py AUDIO_FORMAT_PRIORITY 中：{source}")
-        if suffix not in AUDIO_MP3_PASSTHROUGH_SUFFIXES | AUDIO_M4A_PASSTHROUGH_SUFFIXES:
+        # MP3 and an under-limit M4A are tagged in place; all other formats,
+        # including an oversized M4A, need a temporary converted output.
+        needs_temporary_output = not (
+            suffix == ".mp3"
+            or (
+                suffix == ".m4a"
+                and source.stat().st_size + len(cover_data) + 65536
+                <= APPLE_SYNC_FILE_LIMIT_BYTES
+            )
+        )
+        if needs_temporary_output:
             source_bytes += source.stat().st_size
 
-    free_bytes = shutil.disk_usage(stage_dir).free
-    if source_bytes and free_bytes < source_bytes:
+    free_bytes = shutil.disk_usage(output_root).free
+    required_free_bytes = source_bytes + MIN_FREE_DISK_BYTES
+    if source_bytes and free_bytes < required_free_bytes:
         used_now = total_target_bytes(TARGET_EXPECTED)
         raise DiskSpaceFlushRequired(
-            f"作品 {stage_dir.name} 已完整下载并校验，但转换需要约 {source_bytes} bytes 临时空间，"
-            f"当前仅有 {free_bytes} bytes；正式目录当前占用 {used_now}/{LIMIT_BYTES} bytes。"
+            f"作品 {stage_dir.name} 已完整下载并校验，但转换临时输出约需 {source_bytes} bytes，"
+            f"且必须保留至少 {MIN_FREE_DISK_BYTES} bytes 物理余量；"
+            f"当前可用 {free_bytes} bytes；正式目录当前占用 {used_now}/{LIMIT_BYTES} bytes。"
             "先将正式目录中已完成的作品导入 Apple Music；等待全部音轨确认 Uploaded/Matched 后，"
             "再删除已上传的本地作品目录释放空间，然后单独重试本作品。"
-            "当前暂存目录和原始音轨会完整保留，不会重新下载。"
+            "正式作品目录中的原始音轨与转换临时目录会完整保留，不会重新下载。"
         )
 
     m4a_count = 0
@@ -2665,10 +2663,13 @@ def apply_audio_metadata_and_cover(
 
         # Convert WAV/FLAC/AIFF/AVI/other configured formats to M4A.
         replacing_oversized_m4a = suffix == ".m4a"
+        relative_path = Path(rel)
         if replacing_oversized_m4a:
-            output = source.with_name(f".{source.stem}.asmr-reencoded-{os.getpid()}.m4a")
+            output_base = output_root / relative_path
+            output = output_base.with_name(f".{source.stem}.asmr-reencoded-{os.getpid()}.m4a")
         else:
-            output = source.with_suffix(".m4a")
+            output = (output_root / relative_path).with_suffix(".m4a")
+        output.parent.mkdir(parents=True, exist_ok=True)
 
         for stale_temp in output.parent.glob(f".{output.stem}.asmr-converting-*.m4a"):
             stale_temp.unlink(missing_ok=True)
@@ -2919,11 +2920,13 @@ def finalize_converted_sources(
     track_number_offset: int = 1,
     track_total: int | None = None,
     remove_cover: bool = True,
+    output_dir: Path | None = None,
 ) -> tuple[int, int]:
-    """Verify every Apple Music output, then remove only converted source containers."""
+    """Verify outputs from output_dir while keeping originals in stage_dir until validation."""
     from mutagen.mp4 import MP4
     from mutagen.mp3 import MP3
 
+    output_root = output_dir or stage_dir
     converted_sources: list[Path] = []
     m4a_count = 0
     mp3_count = 0
@@ -2989,7 +2992,7 @@ def finalize_converted_sources(
         if suffix == ".m4a":
             output = source
         else:
-            output = source.with_suffix(".m4a")
+            output = (output_root / Path(rel)).with_suffix(".m4a")
         if not output.is_file():
             fail(f"转换阶段状态已保存，但对应 M4A 不存在：{output}。源文件不会删除。")
         existing_mp4_tags = MP4(output).tags or {}
@@ -3220,14 +3223,12 @@ def wait_aria2_paths(
 def wait_for_legacy_staging_aria2_tasks(
     manager_cfg: dict[str, Any],
     legacy_staging_paths: list[Path] | tuple[Path, ...],
-    new_staging_path: Path,
 ) -> None:
-    """Wait only for existing aria2 jobs whose output is inside a legacy staging root."""
-    new_root = Path(new_staging_path).resolve(strict=False)
+    """Wait for existing aria2 jobs whose output is inside any old global staging root."""
     legacy_roots = []
     for raw_path in legacy_staging_paths:
         root = Path(raw_path).expanduser().resolve(strict=False)
-        if root == new_root or root in legacy_roots or not root.exists():
+        if root in legacy_roots or not root.exists():
             continue
         legacy_roots.append(root)
     if not legacy_roots:
@@ -3426,7 +3427,7 @@ def ensure_recovery_manifest_with_retries(
             return
         last_detail = detail
         logging.warning(
-            "作品 %s 的暂存目录缺少有效 .recover；仅刷新作品/音轨元数据（第 %s/%s 次），"
+            "作品 %s 的正式下载目录缺少有效 .recover；仅刷新作品/音轨元数据（第 %s/%s 次），"
             "不会重复提交音频下载。原因：%s",
             source_ref, attempt, DOWNLOAD_RESOURCE_PROBE_ATTEMPTS, detail[-800:],
         )
@@ -3928,7 +3929,7 @@ def reconcile_legacy_rated_work_records(
             continue
 
         final_dir = TARGET_EXPECTED / source_ref
-        stage_dir = STAGING_EXPECTED / source_ref
+        stage_dir = final_dir / ".asmr-staging"
         if _managed_audio_files(final_dir) or _managed_audio_files(stage_dir):
             work_record.pop("legacy_reconciliation_required", None)
             work_record.pop("legacy_reconciliation_reason", None)
@@ -4121,16 +4122,13 @@ def rate_cloud_star_only(asmrone: str, username: str, base_url: str, work_id: in
 
 
 def should_pause_next_track_start(
-    staged_bytes: int,
+    temporary_bytes: int,
     free_bytes: int,
     shared_bytes: int,
 ) -> bool:
-    """Apply capacity back-pressure only before starting another audio track."""
-    return (
-        staged_bytes >= STAGING_LIMIT_BYTES
-        or free_bytes < MIN_FREE_DISK_BYTES
-        or shared_bytes >= LIMIT_BYTES
-    )
+    """Pause the next track only at the shared-capacity or physical free-space reserve."""
+    del temporary_bytes
+    return free_bytes < MIN_FREE_DISK_BYTES or shared_bytes >= LIMIT_BYTES
 
 
 def track_output_relative_path(track: dict[str, Any]) -> str:
@@ -4184,7 +4182,10 @@ def pause_other_staging_aria2_tasks(
     keep_path: Path,
 ) -> None:
     """Pause only other aria2 jobs whose output is inside our managed staging tree."""
-    staging_root = STAGING_EXPECTED.resolve(strict=False)
+    managed_roots = tuple(dict.fromkeys(
+        [TARGET_EXPECTED.resolve(strict=False), STAGING_EXPECTED.resolve(strict=False)]
+        + [Path(path).expanduser().resolve(strict=False) for path in LEGACY_STAGING_PATHS]
+    ))
     keep_key = normalize_aria2_path(keep_path)
     to_pause: list[str] = []
     for task in aria2_active_waiting_tasks(rpc):
@@ -4201,7 +4202,7 @@ def pause_other_staging_aria2_tasks(
         ]
         managed_paths = [
             path for path in task_paths
-            if path.is_relative_to(staging_root)
+            if any(path.is_relative_to(root) for root in managed_roots)
         ]
         if not managed_paths:
             continue
@@ -4225,11 +4226,11 @@ def pause_other_staging_aria2_tasks(
             time.sleep(0.25)
     if pending:
         raise RuntimeError(
-            "无法将暂存区其他 aria2 音轨安全暂停；不会再提交新的音轨下载。"
+            "无法将其他正式下载/旧暂存 aria2 音轨安全暂停；不会再提交新的音轨下载。"
             f"未确认暂停的 GID：{sorted(pending)}"
         )
     logging.info(
-        "已暂停暂存目录中其他 %s 个旧 aria2 任务；本轮只继续处理当前一首音轨。",
+        "已暂停正式下载目录/旧暂存目录中其他 %s 个 aria2 任务；本轮只继续处理当前一首音轨。",
         len(to_pause),
     )
 
@@ -4286,47 +4287,74 @@ def wait_existing_single_track_task(
 def download_and_verify_single_track(
     asmr: str,
     source_ref: str,
-    stage_dir: Path,
+    work_dir: Path,
     selected: list[dict[str, Any]],
     track: dict[str, Any],
     rpc: Aria2RPC,
+    *,
+    download_dir: Path | None = None,
+    canonical_path: Path | None = None,
 ) -> Path:
-    """Download/resume and online-hash-check only one selected source audio file."""
+    """Download/resume one exact track; keep its recovery manifest in the formal work folder."""
     relative = manager_sanitize_path(str(track.get("path", "")))
-    target_path = stage_dir / relative
+    target_path = (download_dir or work_dir) / relative
+    canonical_target = canonical_path or (work_dir / relative)
     sidecar = Path(str(target_path) + ".aria2")
-    pause_other_staging_aria2_tasks(rpc, target_path)
-    wait_existing_single_track_task(rpc, target_path)
 
-    if target_path.is_file() and not sidecar.is_file():
+    def move_completed_download_to_canonical() -> Path:
+        if target_path.resolve(strict=False) == canonical_target.resolve(strict=False):
+            return canonical_target
+        if sidecar.is_file():
+            raise RuntimeError(
+                f"旧暂存音轨仍有 .aria2 控制文件，不能移动未完成下载：{target_path}"
+            )
+        if not target_path.is_file():
+            raise RuntimeError(f"下载任务结束但缺少完整音轨文件：{target_path}")
+        if canonical_target.exists() or canonical_target.is_symlink():
+            raise RuntimeError(
+                f"正式下载目标已存在，拒绝用旧暂存文件覆盖：{canonical_target}"
+            )
+        canonical_target.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(target_path, canonical_target)
+        logging.info(
+            "旧暂存目录中的完整原始音轨已安全移入正式下载目录：%s -> %s。",
+            target_path, canonical_target,
+        )
+        return canonical_target
+
+    def verify_complete_target() -> Path | None:
+        if not target_path.is_file() or sidecar.is_file():
+            return None
+        completed_path = move_completed_download_to_canonical()
         success, output = check_single_track_with_asmr(
-            asmr, source_ref, stage_dir, track
+            asmr, source_ref, work_dir, track
         )
         if success:
-            logging.info("单首在线哈希校验通过：%s / %s。", source_ref, target_path.name)
-            return target_path
+            logging.info(
+                "单首在线哈希校验通过：%s / %s。",
+                source_ref, completed_path.name,
+            )
+            return completed_path
         raise WorkSkippedForRun(
             f"{source_ref} 的音轨已存在但在线哈希校验未通过，且没有 .aria2 续传控制文件。"
             "为避免覆盖或删除现有音频，本轮保留文件并暂停该作品。"
             f"检查输出：{output[-1500:]}"
         )
 
+    pause_other_staging_aria2_tasks(rpc, target_path)
+    wait_existing_single_track_task(rpc, target_path)
+
+    verified = verify_complete_target()
+    if verified is not None:
+        return verified
+
     last_detail = "尚未取得有效下载地址"
     for attempt in range(1, DOWNLOAD_RESOURCE_PROBE_ATTEMPTS + 1):
         pause_other_staging_aria2_tasks(rpc, target_path)
         if wait_existing_single_track_task(rpc, target_path):
-            if target_path.is_file() and not sidecar.is_file():
-                success, output = check_single_track_with_asmr(
-                    asmr, source_ref, stage_dir, track
-                )
-                if success:
-                    logging.info("单首在线哈希校验通过：%s / %s。", source_ref, target_path.name)
-                    return target_path
-                raise WorkSkippedForRun(
-                    f"{source_ref} 的既有 aria2 音轨任务已结束，但在线哈希校验失败；"
-                    "没有可安全续传的 .aria2 控制文件，因此保留文件并暂停。"
-                    f"检查输出：{output[-1200:]}"
-                )
+            verified = verify_complete_target()
+            if verified is not None:
+                return verified
             if not sidecar.is_file():
                 raise WorkSkippedForRun(
                     f"{source_ref} 的 aria2 任务已结束，但仍没有完整目标文件或续传控制文件："
@@ -4334,7 +4362,7 @@ def download_and_verify_single_track(
                 )
 
         refreshed, refresh_detail = refresh_recovery_metadata(
-            asmr, source_ref, stage_dir, selected
+            asmr, source_ref, work_dir, selected
         )
         if not refreshed:
             last_detail = refresh_detail
@@ -4344,7 +4372,7 @@ def download_and_verify_single_track(
                 refresh_detail[-800:],
             )
         else:
-            url = recovery_url_map(stage_dir, [track]).get(relative)
+            url = recovery_url_map(work_dir, [track]).get(relative)
             if not url:
                 last_detail = f".recover 中没有 {relative!r} 的有效下载地址"
             else:
@@ -4365,37 +4393,22 @@ def download_and_verify_single_track(
                         )
                     if gid:
                         logging.info(
-                            "仅提交当前一首音轨：%s / %s；GID=%s。",
+                            "仅提交当前一首音轨到正式目录：%s / %s；GID=%s。",
                             source_ref, target_path.name, gid,
                         )
                     else:
                         logging.info(
                             "当前一首音轨未创建新任务：%s；%s",
-                            target_path.name, submit_detail,
+                            source_ref, submit_detail,
                         )
                     wait_aria2_paths(rpc, [target_path])
-                    if target_path.is_file() and not sidecar.is_file():
-                        success, output = check_single_track_with_asmr(
-                            asmr, source_ref, stage_dir, track
-                        )
-                        if success:
-                            logging.info(
-                                "单首在线哈希校验通过：%s / %s。",
-                                source_ref, target_path.name,
-                            )
-                            return target_path
-                        if not sidecar.is_file():
-                            raise WorkSkippedForRun(
-                                f"{source_ref} 的单首音轨下载后在线哈希校验未通过，"
-                                "且没有可安全续传的 .aria2 控制文件；保留文件并暂停。"
-                                f"检查输出：{output[-1200:]}"
-                            )
-                        last_detail = output[-1200:]
-                    else:
-                        last_detail = (
-                            "aria2 任务结束后仍缺少完整目标文件或 .aria2 控制文件；"
-                            f"target_exists={target_path.is_file()} sidecar_exists={sidecar.is_file()}"
-                        )
+                    verified = verify_complete_target()
+                    if verified is not None:
+                        return verified
+                    last_detail = (
+                        "aria2 任务结束后仍缺少完整目标文件或 .aria2 控制文件；"
+                        f"target_exists={target_path.is_file()} sidecar_exists={sidecar.is_file()}"
+                    )
 
         if attempt < DOWNLOAD_RESOURCE_PROBE_ATTEMPTS:
             time.sleep(DOWNLOAD_RESOURCE_PROBE_INTERVAL_SECONDS)
@@ -4407,8 +4420,6 @@ def download_and_verify_single_track(
         + last_detail[-1500:],
         attempts=DOWNLOAD_RESOURCE_PROBE_ATTEMPTS,
     )
-
-
 def ensure_trackwise_recover_manifest(
     asmr: str,
     source_ref: str,
@@ -4461,7 +4472,8 @@ def process_trackwise_work(
     work, tracks = fetch_work(asmrone, work_id)
     source_ref = str(rec.get("source_ref") or source_reference(work, work_id))
     rec["source_ref"] = source_ref
-    stage_dir = staging / source_ref
+    work_dir = target / source_ref
+    stage_dir = work_dir / ".asmr-staging"
     manifest_at_start = music_manifest(state)
     downloads_root = DOWNLOADS_EXPECTED.resolve(strict=False)
     already_quarantined = any(
@@ -4509,18 +4521,28 @@ def process_trackwise_work(
         genre = genre_from_age_category(work, work_id)
 
     if phase not in {"stored", "rated"}:
-        stage_dir.mkdir(parents=True, exist_ok=True)
+        if work_dir.is_symlink() or (work_dir.exists() and not work_dir.is_dir()):
+            fail(f"正式下载目录不是普通目录：{work_dir}")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        if stage_dir.is_symlink() or (stage_dir.exists() and not stage_dir.is_dir()):
+            fail(f"逐作品转换临时路径不是普通目录：{stage_dir}")
     target.mkdir(parents=True, exist_ok=True)
-    if phase not in {"stored", "rated"} and (
-        stage_dir.is_symlink() or not stage_dir.is_dir()
-    ):
-        fail(f"逐首暂存路径不是普通目录：{stage_dir}")
     if final_dir.exists() and (final_dir.is_symlink() or not final_dir.is_dir()):
         fail(f"正式作品路径不是普通目录：{final_dir}")
 
     if phase not in {"stored", "rated"}:
+        # Older releases kept .recover beside WAV/M4A source files in staging.
+        # Move only that known metadata file when the new formal work folder
+        # does not already contain its replacement; never merge or overwrite.
+        legacy_recover = stage_dir / ".recover"
+        formal_recover = work_dir / ".recover"
+        if legacy_recover.is_symlink():
+            fail(f"旧暂存 .recover 是符号链接，拒绝读取或移动：{legacy_recover}")
+        if legacy_recover.is_file() and not formal_recover.exists():
+            os.replace(legacy_recover, formal_recover)
+            logging.info("已将旧暂存 .recover 安全迁移到正式作品目录：%s。", source_ref)
         ensure_trackwise_recover_manifest(
-            asmr, source_ref, stage_dir, selected
+            asmr, source_ref, work_dir, selected
         )
         rec["phase"] = "trackwise"
         rec["trackwise_selected_paths"] = selected_paths
@@ -4600,14 +4622,45 @@ def process_trackwise_work(
             for index, track in enumerate(selected, start=1):
                 relative = manager_sanitize_path(str(track.get("path", "")))
                 output_relative = track_output_relative_path(track)
-                source_path = assert_managed_track_path_has_no_symlinks(
-                    stage_dir, relative, "暂存音轨"
+                formal_source_path = assert_managed_track_path_has_no_symlinks(
+                    work_dir, relative, "正式原始音轨"
+                )
+                legacy_source_path = assert_managed_track_path_has_no_symlinks(
+                    stage_dir, relative, "旧暂存原始音轨"
                 )
                 staged_output = assert_managed_track_path_has_no_symlinks(
-                    stage_dir, output_relative, "暂存输出"
+                    stage_dir, output_relative, "临时转换输出"
                 )
                 final_path = assert_managed_track_path_has_no_symlinks(
                     final_dir, output_relative, "正式音轨"
+                )
+                live_statuses = {"active", "waiting", "paused"}
+                formal_tasks = aria2_tasks_for_paths(rpc, [formal_source_path]).get(
+                    normalize_aria2_path(formal_source_path), []
+                )
+                legacy_tasks = aria2_tasks_for_paths(rpc, [legacy_source_path]).get(
+                    normalize_aria2_path(legacy_source_path), []
+                )
+                formal_candidate = (
+                    formal_source_path.is_file()
+                    or Path(str(formal_source_path) + ".aria2").is_file()
+                    or any(str(task.get("status", "")).casefold() in live_statuses for task in formal_tasks)
+                )
+                legacy_candidate = (
+                    legacy_source_path.is_file()
+                    or Path(str(legacy_source_path) + ".aria2").is_file()
+                    or any(str(task.get("status", "")).casefold() in live_statuses for task in legacy_tasks)
+                )
+                if formal_candidate and legacy_candidate:
+                    raise RuntimeError(
+                        f"{source_ref} 的同一音轨同时出现在正式下载目录和旧暂存目录，"
+                        f"为避免重复/冲突处理，保留两份文件并暂停："
+                        f"{formal_source_path}；{legacy_source_path}"
+                    )
+                source_path = (
+                    formal_source_path if formal_candidate
+                    else legacy_source_path if legacy_candidate
+                    else formal_source_path
                 )
                 row = track_records.setdefault(relative, {})
 
@@ -4634,20 +4687,11 @@ def process_trackwise_work(
                     )
                     continue
 
-                task_rows = aria2_tasks_for_paths(rpc, [source_path]).get(
-                    normalize_aria2_path(source_path), []
-                )
-                task_exists = any(
-                    str(task.get("status", "")).casefold()
-                    in {"active", "waiting", "paused"}
-                    for task in task_rows
-                )
                 candidate = (
-                    source_path.is_file()
-                    or Path(str(source_path) + ".aria2").is_file()
+                    formal_candidate
+                    or legacy_candidate
                     or staged_output.is_file()
                     or final_path.is_file()
-                    or task_exists
                 )
                 entry = (
                     index, track, relative, output_relative,
@@ -4674,7 +4718,7 @@ def process_trackwise_work(
                     return False
                 continue
 
-            # Drain files already present in old/partially processed staging first.
+            # Drain files already present in the formal work folder or legacy staging first.
             # Only when none remain may the automation start another network transfer.
             current = already_present[0] if already_present else unfinished[0]
             (
@@ -4703,9 +4747,7 @@ def process_trackwise_work(
                         staged_bytes, free_bytes, shared_bytes
                     ):
                         raise TrackwiseBackpressureReached(
-                            f"{source_ref} 的下一首音轨尚未开始，但容量背压已触发："
-                            f"暂存={staged_bytes / 1_000_000_000:.3f}/"
-                            f"{STAGING_LIMIT_BYTES / 1_000_000_000:.3f} GB，"
+                            f"{source_ref} 的下一首音轨尚未开始，但共享容量/物理空间保护已触发："
                             f"共享占用={shared_bytes / 1_000_000_000:.3f}/"
                             f"{LIMIT_BYTES / 1_000_000_000:.3f} GB，"
                             f"物理可用={free_bytes / 1_000_000_000:.3f} GB。"
@@ -4713,39 +4755,96 @@ def process_trackwise_work(
                         )
 
             row = track_records.setdefault(relative, {})
-            if not final_path.is_file():
-                # A missing source with an existing M4A output means the previous
-                # process completed conversion and source cleanup before it stopped.
-                if not (staged_output.is_file() and not source_path.is_file()):
-                    download_and_verify_single_track(
-                        asmr, source_ref, stage_dir, selected, track, rpc
+            formal_source_path = work_dir / relative
+            source_suffix = Path(relative).suffix.casefold()
+            native_output = source_suffix in {".m4a", ".mp3"}
+            legacy_download = (
+                source_path.resolve(strict=False)
+                != formal_source_path.resolve(strict=False)
+            )
+
+            converted_output_already_promoted = (
+                final_path.is_file()
+                and not formal_source_path.is_file()
+                and not legacy_source_path.is_file()
+                and not staged_output.is_file()
+            )
+
+            if not row.get("prepared") and not converted_output_already_promoted:
+                # Existing raw files from the old staging layout are moved only after
+                # their aria2 task finishes and the sidecar disappears.
+                if (
+                    legacy_download
+                    or not row.get("online_hash_verified")
+                    or not source_path.is_file()
+                ) and not staged_output.is_file():
+                    downloaded_path = download_and_verify_single_track(
+                        asmr,
+                        source_ref,
+                        work_dir,
+                        selected,
+                        track,
+                        rpc,
+                        download_dir=stage_dir if legacy_download else work_dir,
+                        canonical_path=formal_source_path,
                     )
+                    source_path = downloaded_path
                     row["online_hash_verified"] = True
                     row["verified_at"] = int(time.time())
                     save_state(state)
 
                 cover_path = stage_dir / ".asmrone-main-cover.jpg"
                 if not cover_path.is_file():
+                    stage_dir.mkdir(parents=True, exist_ok=True)
                     cover_path = download_original_cover(asmrone, work_id, stage_dir)
 
-                if source_path.is_file() and not row.get("prepared"):
+                if formal_source_path.is_file():
                     apply_audio_metadata_and_cover(
-                        stage_dir, [track], title, artists, genre, cover_path,
+                        work_dir, [track], title, artists, genre, cover_path,
                         comment_additions, composer=composer,
                         track_number_offset=index, track_total=len(selected),
+                        output_dir=stage_dir,
                     )
                 finalize_converted_sources(
-                    stage_dir, [track], title, artists, genre, cover_path,
+                    work_dir, [track], title, artists, genre, cover_path,
                     comment_additions, composer=composer,
                     track_number_offset=index, track_total=len(selected),
                     remove_cover=False,
+                    output_dir=stage_dir,
                 )
-                if not staged_output.is_file():
+                if native_output and formal_source_path.resolve(strict=False) != final_path.resolve(strict=False):
+                    if final_path.exists() or final_path.is_symlink():
+                        fail(f"正式上传目录已有同名音轨，拒绝覆盖：{final_path}")
+                    final_path.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(formal_source_path, final_path)
+                    row["promoted"] = True
+                    row["promoted_at"] = int(time.time())
+                    save_state(state)
+                prepared_output = final_path if native_output else staged_output
+                if not prepared_output.is_file():
                     fail(
-                        f"{source_ref} 的单首音轨通过转换流程后未生成预期文件：{staged_output}"
+                        f"{source_ref} 的单首音轨完成标签/转换验证后没有预期输出：{prepared_output}"
                     )
                 row["prepared"] = True
                 row["prepared_at"] = int(time.time())
+                row["output_relative_path"] = output_relative
+                save_state(state)
+            elif converted_output_already_promoted and not row.get("prepared"):
+                finalized_cover = stage_dir / ".asmrone-main-cover.jpg"
+                if not finalized_cover.is_file():
+                    stage_dir.mkdir(parents=True, exist_ok=True)
+                    finalized_cover = download_original_cover(asmrone, work_id, stage_dir)
+                finalize_converted_sources(
+                    final_dir, [track], title, artists, genre, finalized_cover,
+                    comment_additions, composer=composer,
+                    track_number_offset=index, track_total=len(selected),
+                    remove_cover=False,
+                    output_dir=final_dir,
+                )
+                row["prepared"] = True
+                row["prepared_at"] = int(time.time())
+                row["promoted"] = True
+                row["promoted_at"] = int(time.time())
                 row["output_relative_path"] = output_relative
                 save_state(state)
 
@@ -4753,19 +4852,19 @@ def process_trackwise_work(
             if staged_output.is_file():
                 if final_path.exists():
                     raise RuntimeError(
-                        f"逐首归档目标已存在但暂存副本也存在，拒绝覆盖或合并：{final_path}"
+                        f"逐首归档目标已存在但临时转换副本也存在，拒绝覆盖或合并：{final_path}"
                     )
-                os.rename(staged_output, final_path)
+                os.replace(staged_output, final_path)
                 row["promoted"] = True
                 row["promoted_at"] = int(time.time())
                 save_state(state)
                 logging.info(
-                    "单首音轨已从暂存移入正式作品目录：%s / %s。",
+                    "单首音轨已从临时转换目录移入正式作品目录：%s / %s。",
                     source_ref, final_path.name,
                 )
             elif not final_path.is_file():
                 fail(
-                    f"{source_ref} 的单首音轨既不在暂存目录，也不在正式目录；"
+                    f"{source_ref} 的单首音轨既不在临时转换目录，也不在正式目录；"
                     f"不重新下载或覆盖：{relative}"
                 )
 
@@ -4801,6 +4900,21 @@ def process_trackwise_work(
                 if not flush_pending_uploads():
                     return False
             manifest = music_manifest(state)
+
+        # Covers and old recovery manifests are temporary metadata, not source audio.
+        for temporary_metadata in (
+            stage_dir / ".asmrone-main-cover.jpg",
+            stage_dir / ".recover",
+        ):
+            if temporary_metadata.is_symlink():
+                fail(f"暂存临时元数据路径是符号链接，拒绝清理：{temporary_metadata}")
+            if temporary_metadata.is_file():
+                temporary_metadata.unlink()
+        try:
+            stage_dir.rmdir()
+        except OSError:
+            # Preserve unknown files or interrupted artifacts for the next recovery run.
+            pass
 
         rec["trackwise_completed_count"] = len(selected)
         rec["phase"] = "stored"
@@ -4907,8 +5021,8 @@ def process_one(
     work, tracks = fetch_work(asmrone, work_id) if phase not in {"stored", "rated"} else ({}, [])
     source_ref = str(rec.get("source_ref") or source_reference(work, work_id))
     rec["source_ref"] = source_ref
-    stage_dir = staging / source_ref
     final_dir = target / source_ref
+    stage_dir = final_dir / ".asmr-staging"
 
     if phase in {"stored", "rated"}:
         if phase == "rated" and not rec.get("music_tracks") and not _managed_audio_files(final_dir):
@@ -5334,11 +5448,35 @@ def ffprobe_info(ffprobe: str, path: Path) -> dict[str, Any]:
 
 
 def convert_legacy_wavs(state: dict[str, Any]) -> None:
+    # Raw tracks owned by the current trackwise pipeline are not legacy import files.
+    # They must pass the per-track online hash, metadata, conversion and upload gates.
+    managed_trackwise_sources: set[str] = set()
+    active_phases = {
+        "new", "downloading", "downloaded", "verified", "tagging",
+        "converted", "tagged", "trackwise",
+    }
+    for record in state.get("works", {}).values():
+        if not isinstance(record, dict) or str(record.get("phase") or "") not in active_phases:
+            continue
+        source_ref = str(record.get("source_ref") or "")
+        if not re.fullmatch(r"(?:RJ|VJ|BJ)\d{6,}", source_ref, flags=re.IGNORECASE):
+            continue
+        work_dir = TARGET_EXPECTED / source_ref
+        for path in _managed_audio_files(work_dir):
+            managed_trackwise_sources.add(str(path.resolve(strict=False)))
+        for relative in record.get("trackwise_selected_paths", []):
+            safe_relative = manager_sanitize_path(str(relative))
+            if safe_relative:
+                managed_trackwise_sources.add(
+                    str((work_dir / safe_relative).resolve(strict=False))
+                )
+
     wavs = sorted(
         p for p in TARGET_EXPECTED.rglob("*")
         if p.is_file()
         and p.suffix.lower() in {".wav", ".wave"}
-        and not p.is_relative_to(STAGING_EXPECTED)
+        and not is_per_work_staging_path(p, TARGET_EXPECTED)
+        and str(p.resolve(strict=False)) not in managed_trackwise_sources
     )
     if not wavs:
         return
@@ -5362,14 +5500,23 @@ def convert_legacy_wavs(state: dict[str, Any]) -> None:
         groups.setdefault(work_dir, []).append(src)
 
     state_works = state.get("works", {})
-    staging_tmp = STAGING_EXPECTED / ".legacy-wav-migration"
-    if staging_tmp.exists():
-        raise RuntimeError(f"A previous legacy WAV migration is unfinished: {staging_tmp}. Manual inspection required.")
-    staging_tmp.mkdir(parents=True, exist_ok=False)
+    staging_tmp_by_work: dict[Path, Path] = {}
+    temp_by_destination: dict[Path, Path] = {}
     prepared: list[tuple[Path, Path, Path]] = []  # source, temp output, destination
 
     try:
         for work_dir, work_wavs in groups.items():
+            stage_dir = work_dir / ".asmr-staging"
+            if stage_dir.is_symlink() or (stage_dir.exists() and not stage_dir.is_dir()):
+                raise RuntimeError(f"RJ 临时转换目录不是普通目录：{stage_dir}")
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            staging_tmp = stage_dir / ".legacy-wav-migration"
+            if staging_tmp.is_symlink() or staging_tmp.exists():
+                raise RuntimeError(
+                    f"该 RJ 已有未完成的 WAV 转换临时目录；保留现场并暂停：{staging_tmp}"
+                )
+            staging_tmp.mkdir(parents=True, exist_ok=False)
+            staging_tmp_by_work[work_dir] = staging_tmp
             ref = work_dir.name
             match = re.search(r"(\d+)$", ref)
             work_key = match.group(1) if match else ""
@@ -5433,7 +5580,7 @@ def convert_legacy_wavs(state: dict[str, Any]) -> None:
                 destination = source.with_suffix(".m4a")
                 if destination.exists():
                     raise RuntimeError(f"Legacy WAV conversion destination already exists: {destination}")
-                relative = source.relative_to(TARGET_EXPECTED).with_suffix(".m4a")
+                relative = source.relative_to(work_dir).with_suffix(".m4a")
                 temp = staging_tmp / relative
                 temp.parent.mkdir(parents=True, exist_ok=True)
 
@@ -5504,6 +5651,7 @@ def convert_legacy_wavs(state: dict[str, Any]) -> None:
                 if out_info.get("codec_name") == "alac" and pcm_hash(ffmpeg, temp) != source_hash:
                     raise RuntimeError(f"Legacy M4A changed lossless PCM after metadata writing: {temp}")
                 prepared.append((source, temp, destination))
+                temp_by_destination[destination] = temp
                 logging.info("旧 WAV 已准备为 M4A：%s（%s）", source, out_info.get("codec_name"))
 
         current_bytes = total_target_bytes(TARGET_EXPECTED)
@@ -5537,7 +5685,7 @@ def convert_legacy_wavs(state: dict[str, Any]) -> None:
         except Exception:
             for output in reversed(moved_outputs):
                 # The validated conversion remains in staging on rollback.
-                rollback_temp = staging_tmp / output.relative_to(TARGET_EXPECTED)
+                rollback_temp = temp_by_destination[output]
                 rollback_temp.parent.mkdir(parents=True, exist_ok=True)
                 if output.exists():
                     os.replace(output, rollback_temp)
@@ -5546,7 +5694,12 @@ def convert_legacy_wavs(state: dict[str, Any]) -> None:
                 if backup.exists():
                     os.replace(backup, original)
             raise
-        shutil.rmtree(staging_tmp, ignore_errors=True)
+        for staging_tmp in staging_tmp_by_work.values():
+            shutil.rmtree(staging_tmp)
+            try:
+                staging_tmp.parent.rmdir()
+            except OSError:
+                pass
         logging.info("旧 WAV 已转换为 Apple Music 兼容 M4A；原始 WAV 保存在：%s", ORIGINAL_WAV_ARCHIVE)
     except Exception:
         # Do not clean a failed migration workdir: it is evidence for safe recovery.
@@ -5610,6 +5763,27 @@ def list_local_audio_files(
         source_ref = str(work_record.get("source_ref") or "")
         if not re.fullmatch(r"(?:RJ|VJ|BJ)\d{6,}", source_ref, flags=re.IGNORECASE):
             continue
+
+        # The original download can itself be M4A/MP3. Do not let the global
+        # formal-directory importer bypass the active per-track validation gate.
+        if str(work_record.get("phase") or "") == "trackwise":
+            track_rows = work_record.get("trackwise_tracks", {})
+            track_rows = track_rows if isinstance(track_rows, dict) else {}
+            for relative in work_record.get("trackwise_selected_paths", []):
+                safe_relative = manager_sanitize_path(str(relative))
+                if not safe_relative:
+                    continue
+                raw_source = TARGET_EXPECTED / source_ref / safe_relative
+                row = track_rows.get(safe_relative, {})
+                row = row if isinstance(row, dict) else {}
+                if (
+                    raw_source.suffix.casefold() in {".m4a", ".mp3"}
+                    and not row.get("prepared")
+                    and not row.get("ready_for_upload")
+                    and not row.get("completed")
+                ):
+                    excluded.add(str(raw_source.resolve(strict=False)))
+
         for row in work_record.get("deferred_conversion_tracks", []):
             if isinstance(row, dict) and row.get("path"):
                 deferred_source = TARGET_EXPECTED / source_ref / str(row["path"])
@@ -5621,7 +5795,7 @@ def list_local_audio_files(
         if p.is_file()
         and not p.is_symlink()
         and p.suffix.lower() in {".m4a", ".mp3"}
-        and not p.is_relative_to(STAGING_EXPECTED)
+        and not is_per_work_staging_path(p, TARGET_EXPECTED)
         and str(p.resolve(strict=False)) not in excluded
     )
     for p in files:
@@ -6608,47 +6782,34 @@ def query_cloud_statuses(pids: list[str]) -> dict[str, str]:
 def query_cloud_statuses_with_recovery(
     pids: list[str], state: dict[str, Any]
 ) -> dict[str, str]:
-    """Retry cloud-state reads after asking Music to launch/wake, without re-importing tracks."""
+    """Retry cloud-state reads and Music recovery indefinitely; never abandon a batch."""
     recovery_attempts = 0
     while True:
         try:
             statuses = query_cloud_statuses(pids)
         except Exception as exc:
-            if recovery_attempts >= MUSIC_STATUS_QUERY_RECOVERY_ATTEMPTS:
-                message = (
-                    "Apple Music 云端状态查询在连续 "
-                    f"{MUSIC_STATUS_QUERY_RECOVERY_ATTEMPTS} 次重新启动/唤醒尝试后仍失败；"
-                    "本次自动化已停止。所有未确认音轨、本地文件、Music 资料库记录和 Marked 项均保留；"
-                    "不会重新导入、删除曲库记录或释放本地文件。"
-                    f"最后错误：{str(exc)[-1500:]}"
-                )
-                atomic_write_json(MUSIC_MANIFEST_FILE, music_manifest(state))
-                save_state(state)
-                logging.error(message)
-                raise RuntimeError(message) from exc
-
             recovery_attempts += 1
-            logging.warning(
-                "Apple Music 云端状态查询失败；准备第 %s/%s 次重新启动/唤醒 Music，"
-                "随后立即重新查询。未确认文件和曲库记录均保留。原因：%s",
-                recovery_attempts, MUSIC_STATUS_QUERY_RECOVERY_ATTEMPTS, exc,
+            delay = min(
+                60,
+                max(1, MUSIC_STATUS_QUERY_RECOVERY_DELAY_SECONDS)
+                * (2 ** min(recovery_attempts - 1, 5)),
+            )
+            logging.error(
+                "Apple Music 云端状态查询第 %s 次仍失败；不会把 unknown 当成失败或完成，"
+                "不会退出脚本、删除曲库记录或释放本地文件。继续唤醒 Music 并重试（%s 秒后）。原因：%s",
+                recovery_attempts, delay, exc,
             )
             try:
                 ensure_apple_music_running(relaunch=True, max_attempts=1)
             except Exception as launch_exc:
                 logging.error(
-                    "Apple Music 第 %s/%s 次后台启动/前台回退仍未就绪；"
-                    "不会停止本轮恢复，会继续下一次启动与状态请求：%s",
-                    recovery_attempts, MUSIC_STATUS_QUERY_RECOVERY_ATTEMPTS, launch_exc,
-                )
-            else:
-                logging.info(
-                    "Apple Music 第 %s/%s 次启动/唤醒检查已就绪；正在重新请求云端状态。",
-                    recovery_attempts, MUSIC_STATUS_QUERY_RECOVERY_ATTEMPTS,
+                    "Apple Music 当前尚未通过启动/Apple Events/资料库就绪检查；"
+                    "保留当前批次和全部文件，继续恢复：%s",
+                    launch_exc,
                 )
             atomic_write_json(MUSIC_MANIFEST_FILE, music_manifest(state))
             save_state(state)
-            time.sleep(MUSIC_STATUS_QUERY_RECOVERY_DELAY_SECONDS)
+            time.sleep(delay)
             continue
 
         state.pop("music_status_query_error_since_epoch", None)
@@ -7802,7 +7963,7 @@ def retry_cloud_error_tracks(
 def upload_status_has_stalled(
     record: dict[str, Any], status: str, now: float | None = None
 ) -> bool:
-    """True after one hour with no change in a nonterminal Music state."""
+    """Advisory only: report whether a nonterminal Music state has been unchanged for an hour."""
     current = time.time() if now is None else float(now)
     normalized = str(status or "unknown").casefold()
     previous = str(record.get("cloud_status") or "").casefold()
@@ -8300,13 +8461,11 @@ def retry_deferred_audio_transcodes(
 
 
 def wait_until_uploaded_and_release(state: dict[str, Any], asmrone: str) -> bool:
-    """Release successes and retry explicit Music errors while protecting uncertain imports.
+    """Wait for confirmed upload states; keep unknown/pending tracks active indefinitely.
 
-    Normal uploading/pending tracks settle first. Explicit Cloud Status=error tracks
-    are retried three times from byte-verified copies. Cloud-state query execution
-    errors trigger up to five Music launch/wake attempts and immediate re-queries;
-    only then does this run abort with all uncertain data preserved. Unchanged
-    unknown/pending states remain eligible for manual review after one hour.
+    Explicit Cloud Status=error tracks retain the existing byte-verified retry workflow.
+    Query execution failures wake Music and retry indefinitely. Unknown/pending states
+    are never promoted to manual review merely because time passed.
     """
     manifest = music_manifest(state)
     successful = {str(x).casefold() for x in USER_CONFIG.UPLOAD_SUCCESS_STATUSES}
@@ -8661,12 +8820,20 @@ def wait_until_uploaded_and_release(state: dict[str, Any], asmrone: str) -> bool
                 continue
             record.pop("error_since_epoch", None)
             if upload_status_has_stalled(record, status or "unknown"):
-                mark_manual_review(
-                    key, record,
-                    f"Apple Music 状态连续 {UPLOAD_STATUS_STALL_TIMEOUT_SECONDS // 60} 分钟没有变化"
-                    f"（当前状态={status or 'unknown'}）；保留文件和资料库记录，不再无限等待",
-                )
-                continue
+                now_epoch = int(time.time())
+                last_notice = record.get("upload_status_stall_notice_epoch")
+                if (
+                    not isinstance(last_notice, (int, float))
+                    or now_epoch - int(last_notice) >= UPLOAD_STATUS_STALL_TIMEOUT_SECONDS
+                ):
+                    logging.warning(
+                        "Apple Music 曲目状态已连续 %s 分钟未变化（%s）：%s。"
+                        "这不是失败或完成；不转人工审核、不跳过、不退出 Music，继续轮询直到 Uploaded/Matched。",
+                        UPLOAD_STATUS_STALL_TIMEOUT_SECONDS // 60,
+                        status or "unknown",
+                        Path(key).name,
+                    )
+                    record["upload_status_stall_notice_epoch"] = now_epoch
             pending.append((key, status or "unknown"))
 
         atomic_write_json(MUSIC_MANIFEST_FILE, manifest)
@@ -8940,81 +9107,111 @@ tell application "Music"
 end tell
 '''
 
-MUSIC_UI_ACCESS_PROBE_APPLESCRIPT = r'''
-tell application "System Events"
-    tell application process "Music"
-        set windowCount to count of windows
-        return "music-ui-access-ok:" & (windowCount as text)
-    end tell
-end tell
-'''
+MUSIC_CLOUD_LIBRARY_ACTIVITY_APPLESCRIPT = r'''
+tell application "Music"
+    set libraryTracks to every file track of library playlist 1
+    set fileTrackCount to count of libraryTracks
+    set cloudStatusCount to 0
+    set unknownCount to 0
+    set notUploadedCount to 0
+    set unrecognizedCount to 0
+    set knownStatuses to {"purchased", "matched", "uploaded", "ineligible", "removed", "error", "duplicate", "subscription", "prerelease", "no longer available"}
 
-# Only dismiss the explicit cloud-upload confirmation, and only through its
-# affirmative "stay open" control. Any unknown alert is left untouched.
-MUSIC_CLOUD_UPLOAD_QUIT_DIALOG_APPLESCRIPT = r'''
-tell application "System Events"
-    tell application process "Music"
-        repeat with windowRef in windows
-            set combinedText to ""
-            set safeButton to missing value
-            try
-                set combinedText to name of windowRef as text
-            end try
-            try
-                set uiElements to (entire contents of windowRef) as list
-            on error
-                return "ui-tree-unreadable"
-            end try
+    -- Music can fail with AppleScript error -1728 when a single stale track
+    -- reference is included in a very large property request. Read bounded
+    -- batches, then isolate an unreadable item as "unknown" rather than
+    -- losing the status of every other file track in the library.
+    set batchSize to 100
+    repeat with batchStart from 1 to fileTrackCount by batchSize
+        set batchEnd to batchStart + batchSize - 1
+        if batchEnd > fileTrackCount then set batchEnd to fileTrackCount
 
-            repeat with elementRef in uiElements
-                set elementRole to ""
-                set elementName to ""
-                set elementValue to ""
-                set elementDescription to ""
-                try
-                    set elementRole to role of elementRef as text
-                end try
-                try
-                    set elementName to name of elementRef as text
-                    set combinedText to combinedText & " " & elementName
-                end try
-                try
-                    set elementValue to value of elementRef as text
-                    set combinedText to combinedText & " " & elementValue
-                end try
-                try
-                    set elementDescription to description of elementRef as text
-                    set combinedText to combinedText & " " & elementDescription
-                end try
+        set batchTracks to {}
+        repeat with trackIndex from batchStart to batchEnd
+            set end of batchTracks to item trackIndex of libraryTracks
+        end repeat
 
-                if elementRole is "AXButton" then
-                    if elementName is "不退出" or elementName is "不要退出" or elementName is "Don't Quit" or elementName is "Don’t Quit" or elementName is "Do Not Quit" or elementName is "終了しない" or elementName is "종료 안 함" or elementName is "Cancel" then
-                        set safeButton to elementRef
+        set batchQuerySucceeded to true
+        try
+            set batchStatuses to cloud status of batchTracks
+        on error errorMessage number errorNumber
+            if errorNumber is -1728 then
+                set batchQuerySucceeded to false
+            else
+                error errorMessage number errorNumber
+            end if
+        end try
+
+        if batchQuerySucceeded then
+            if (count of batchStatuses) is (batchEnd - batchStart + 1) then
+                repeat with statusRef in batchStatuses
+                    try
+                        set statusText to (contents of statusRef) as text
+                    on error
+                        set statusText to "unknown"
+                    end try
+                    set cloudStatusCount to cloudStatusCount + 1
+                    if statusText is "unknown" then
+                        set unknownCount to unknownCount + 1
+                    else if statusText is "not uploaded" then
+                        set notUploadedCount to notUploadedCount + 1
+                    else
+                        set knownStatus to false
+                        repeat with knownStatusRef in knownStatuses
+                            if statusText is (contents of knownStatusRef as text) then
+                                set knownStatus to true
+                                exit repeat
+                            end if
+                        end repeat
+                        if not knownStatus then set unrecognizedCount to unrecognizedCount + 1
                     end if
+                end repeat
+            else
+                set batchQuerySucceeded to false
+            end if
+        end if
+
+        if not batchQuerySucceeded then
+            -- A single stale object specifier must not make the whole library
+            -- unreadable. Retry this bounded section one track at a time;
+            -- only the individual track that still fails becomes "unknown".
+            repeat with trackIndex from batchStart to batchEnd
+                try
+                    set statusText to (cloud status of (item trackIndex of libraryTracks)) as text
+                on error
+                    set statusText to "unknown"
+                end try
+                set cloudStatusCount to cloudStatusCount + 1
+                if statusText is "unknown" then
+                    set unknownCount to unknownCount + 1
+                else if statusText is "not uploaded" then
+                    set notUploadedCount to notUploadedCount + 1
+                else
+                    set knownStatus to false
+                    repeat with knownStatusRef in knownStatuses
+                        if statusText is (contents of knownStatusRef as text) then
+                            set knownStatus to true
+                            exit repeat
+                        end if
+                    end repeat
+                    if not knownStatus then set unrecognizedCount to unrecognizedCount + 1
                 end if
             end repeat
+        end if
+    end repeat
 
-            set uploadWarningFound to false
-            ignoring case
-                if (combinedText contains "云端音乐资料库" and combinedText contains "上传" and combinedText contains "取消") or ¬
-                    (combinedText contains "cloud music library" and combinedText contains "upload" and combinedText contains "cancel") or ¬
-                    (combinedText contains "icloud music library" and combinedText contains "upload" and combinedText contains "cancel") or ¬
-                    (combinedText contains "クラウドミュージックライブラリ" and combinedText contains "アップロード" and combinedText contains "キャンセル") then
-                    set uploadWarningFound to true
-                end if
-            end ignoring
+    if cloudStatusCount is not fileTrackCount then
+        error "Music returned an incomplete cloud-status scan"
+    end if
 
-            if uploadWarningFound then
-                if safeButton is missing value then
-                    return "cloud-warning-without-safe-button"
-                end if
-                click safeButton
-                return "dismissed-cloud-upload-warning"
-            end if
-        end repeat
-    end tell
+    set convertingNow to converting
+    return (fileTrackCount as text) & (ASCII character 9) & ¬
+        (cloudStatusCount as text) & (ASCII character 9) & ¬
+        (unknownCount as text) & (ASCII character 9) & ¬
+        (notUploadedCount as text) & (ASCII character 9) & ¬
+        (unrecognizedCount as text) & (ASCII character 9) & ¬
+        (convertingNow as text)
 end tell
-return "no-cloud-upload-warning"
 '''
 
 
@@ -9160,164 +9357,188 @@ def ensure_apple_music_running(
     )
 
 
-def _run_music_ui_script(script: str, action: str) -> str:
-    """Run a bounded System Events query and surface permission/UI errors clearly."""
+def query_music_library_cloud_activity() -> dict[str, int | bool]:
+    """Read cloud status for every library track without using System Events or UI scripting."""
     try:
         result = subprocess.run(
-            ["/usr/bin/osascript", "-e", script],
+            ["/usr/bin/osascript", "-e", MUSIC_CLOUD_LIBRARY_ACTIVITY_APPLESCRIPT],
             text=True,
             capture_output=True,
-            timeout=MUSIC_APP_UI_SCRIPT_TIMEOUT_SECONDS,
+            timeout=MUSIC_CLOUD_IDLE_QUERY_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise RuntimeError(f"{action}失败：{exc}") from exc
+        raise RuntimeError(f"读取 Apple Music 全库云端状态失败：{exc}") from exc
+
     if result.returncode != 0:
-        detail = (result.stderr or result.stdout or "").strip()[-1200:]
+        detail = (result.stderr or result.stdout or "").strip()[-1500:]
         raise RuntimeError(
-            f"{action}失败：{detail or f'osascript 退出码 {result.returncode}'}。"
-            "请确认启动自动化的 Terminal/iTerm 已获准使用 macOS 辅助功能，"
-            "并允许其通过自动化控制 System Events。"
+            "读取 Apple Music 全库云端状态失败；不会请求退出 Music："
+            f"{detail or f'osascript 退出码 {result.returncode}'}"
         )
-    return (result.stdout or "").strip()
 
-
-def verify_music_ui_scripting_access() -> None:
-    """Check UI scripting permission before issuing any quit request."""
-    output = _run_music_ui_script(
-        MUSIC_UI_ACCESS_PROBE_APPLESCRIPT,
-        "检查 Apple Music 辅助功能访问权限",
-    )
-    if not output.startswith("music-ui-access-ok:"):
+    fields = (result.stdout or "").strip().split("\t")
+    if len(fields) != 6:
         raise RuntimeError(
-            f"Apple Music 辅助功能预检查回执异常：{output!r}；"
-            "不会请求退出 Music，也不会开始下一批。"
+            f"Apple Music 全库云端状态回执不完整：预期 6 个字段，实际 {len(fields)} 个；"
+            "不会请求退出 Music。"
         )
-    logging.info("Apple Music 辅助功能访问检查通过；允许安全识别云端上传退出提示。")
+
+    try:
+        file_track_count, cloud_status_count, unknown_count, not_uploaded_count, unrecognized_count = (
+            int(value) for value in fields[:5]
+        )
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Apple Music 全库云端状态数量不是有效整数：{fields!r}；不会请求退出 Music。"
+        ) from exc
+
+    converting_text = fields[5].strip().casefold()
+    if converting_text not in {"true", "false"}:
+        raise RuntimeError(
+            f"Apple Music converting 状态无法识别：{fields[5]!r}；不会请求退出 Music。"
+        )
+    if min(
+        file_track_count,
+        cloud_status_count,
+        unknown_count,
+        not_uploaded_count,
+        unrecognized_count,
+    ) < 0 or cloud_status_count != file_track_count:
+        raise RuntimeError(
+            f"Apple Music 全库状态数量不一致或为负数：{fields!r}；不会请求退出 Music。"
+        )
+    if unknown_count + not_uploaded_count + unrecognized_count > cloud_status_count:
+        raise RuntimeError(
+            f"Apple Music 全库待确认状态数量超过曲目总数：{fields!r}；不会请求退出 Music。"
+        )
+
+    return {
+        "file_track_count": file_track_count,
+        "cloud_status_count": cloud_status_count,
+        "unknown_count": unknown_count,
+        "not_uploaded_count": not_uploaded_count,
+        "unrecognized_count": unrecognized_count,
+        "converting": converting_text == "true",
+    }
 
 
-def dismiss_music_cloud_upload_quit_dialog() -> str:
-    """Return a known UI state; never click a quit/confirm button."""
-    output = _run_music_ui_script(
-        MUSIC_CLOUD_UPLOAD_QUIT_DIALOG_APPLESCRIPT,
-        "检查 Apple Music 云端上传退出提示",
-    )
-    if output not in {
-        "no-cloud-upload-warning",
-        "dismissed-cloud-upload-warning",
-        "cloud-warning-without-safe-button",
-        "ui-tree-unreadable",
-    }:
-        raise RuntimeError(f"Apple Music 退出提示检测返回未知状态：{output!r}")
-    return output
+def wait_for_music_cloud_library_idle() -> None:
+    """Wait indefinitely for stable full-library idle; transient failures never end automation."""
+    clean_samples = 0
+    previous_library_count: int | None = None
+    required_samples = MUSIC_CLOUD_IDLE_REQUIRED_SAMPLES
+    recovery_attempts = 0
 
-
-def _stop_music_quit_request(process: subprocess.Popen[str]) -> None:
-    """Stop only the waiting osascript client; never terminate Music.app."""
-    if process.poll() is None:
-        process.terminate()
+    while clean_samples < required_samples:
         try:
-            process.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
+            activity = query_music_library_cloud_activity()
+        except Exception as exc:
+            clean_samples = 0
+            previous_library_count = None
+            recovery_attempts += 1
+            delay = min(
+                60,
+                max(1, MUSIC_STATUS_QUERY_RECOVERY_DELAY_SECONDS)
+                * (2 ** min(recovery_attempts - 1, 5)),
+            )
             logging.error(
-                "已请求结束等待中的 osascript 客户端，但它未在 5 秒内退出；"
-                "不会对 Apple Music 进程执行任何强制操作。"
+                "Apple Music 全库云端状态查询第 %s 次失败；保持 Music 运行，"
+                "不退出、不开始下一批，持续尝试恢复（%s 秒后重试）。原因：%s",
+                recovery_attempts, delay, exc,
+            )
+            try:
+                ensure_apple_music_running(relaunch=True, max_attempts=1)
+            except Exception as launch_exc:
+                logging.error(
+                    "Music 尚未恢复到 Apple Events 与资料库可读取状态；"
+                    "不会终止自动化，将继续启动/唤醒：%s",
+                    launch_exc,
+                )
+            time.sleep(delay)
+            continue
+
+        recovery_attempts = 0
+        library_count = int(activity["file_track_count"])
+        unknown_count = int(activity["unknown_count"])
+        not_uploaded_count = int(activity["not_uploaded_count"])
+        unrecognized_count = int(activity["unrecognized_count"])
+        converting = bool(activity["converting"])
+
+        blockers = unknown_count + not_uploaded_count + unrecognized_count
+        if blockers or converting:
+            clean_samples = 0
+            logging.warning(
+                "Apple Music 全库云端任务尚未确认空闲：本地文件曲目总数=%s，unknown=%s，"
+                "not uploaded=%s，未识别状态=%s，Music converting=%s。"
+                "保持 Music 运行；%s 秒后重新检查。",
+                library_count,
+                unknown_count,
+                not_uploaded_count,
+                unrecognized_count,
+                converting,
+                MUSIC_CLOUD_IDLE_POLL_SECONDS,
+            )
+        else:
+            if previous_library_count is None or library_count != previous_library_count:
+                clean_samples = 1
+            else:
+                clean_samples += 1
+            logging.info(
+                "Apple Music 全库云端状态检查通过：%s/%s 次连续空闲检查；"
+                "本地文件曲目=%s，未上传/未知/未识别状态=0，converting=false。",
+                clean_samples,
+                required_samples,
+                library_count,
             )
 
+        previous_library_count = library_count
+        if clean_samples < required_samples:
+            time.sleep(MUSIC_CLOUD_IDLE_POLL_SECONDS)
 
-def request_music_quit_once() -> str:
-    """Request a normal quit and monitor/dismiss only the explicit upload warning."""
+
+def quit_apple_music_normally() -> None:
+    """Send a normal Music quit event only after the full-library idle gate passes."""
     try:
-        process = subprocess.Popen(
+        result = subprocess.run(
             ["/usr/bin/osascript", "-e", 'tell application "Music" to quit'],
             text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
+            timeout=MUSIC_APP_QUIT_TIMEOUT_SECONDS,
         )
-    except OSError as exc:
-        raise RuntimeError(f"无法请求 Apple Music 正常退出：{exc}") from exc
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if not _music_process_running():
+            logging.info("Apple Music 在正常退出请求等待期间已自行退出。")
+            return
+        raise RuntimeError(
+            "Apple Music 正常退出请求超时或执行失败；Music 仍在运行，"
+            "不会强制结束进程，也不会开始下一批。"
+            f"详情：{exc}"
+        ) from exc
 
-    deadline = time.monotonic() + MUSIC_APP_QUIT_TIMEOUT_SECONDS
-    while True:
-        try:
-            dialog_state = dismiss_music_cloud_upload_quit_dialog()
-        except Exception:
-            _stop_music_quit_request(process)
-            raise
+    if result.returncode != 0:
+        if not _music_process_running():
+            logging.info("Apple Music 已退出；正常退出脚本返回非零，但进程确认已结束。")
+            return
+        detail = (result.stderr or result.stdout or "").strip()[-1500:]
+        raise RuntimeError(
+            "Apple Music 正常退出请求失败；Music 仍在运行，不会强制结束进程或开始下一批："
+            f"{detail or f'osascript 退出码 {result.returncode}'}"
+        )
 
-        if dialog_state == "dismissed-cloud-upload-warning":
-            # We clicked only the explicit "不退出/Don't Quit" control in the
-            # window whose text says a cloud upload would be cancelled.
-            try:
-                process.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                _stop_music_quit_request(process)
-            if not _music_process_running():
-                raise RuntimeError(
-                    "已选择 Apple Music 的“不退出”按钮，但 Music 进程仍意外消失；"
-                    "为防止云端任务中断，停止后续批次。"
-                )
-            return "cloud-upload-pending"
-
-        if dialog_state in {"cloud-warning-without-safe-button", "ui-tree-unreadable"}:
-            _stop_music_quit_request(process)
-            raise RuntimeError(
-                "Apple Music 出现云端上传退出提示，但无法可靠识别“不退出”按钮或读取界面；"
-                "已保留 Music 运行，不会点击任何退出按钮，也不会开始下一批。"
-            )
-
-        if process.poll() is not None:
-            stdout, stderr = process.communicate()
-            if not _music_process_running():
-                return "exited"
-            try:
-                _wait_for_music_process(
-                    False, MUSIC_APP_QUIT_TIMEOUT_SECONDS, "等待 Music.app 完成正常退出"
-                )
-            except Exception as exc:
-                detail = (stderr or stdout or "").strip()[-1200:]
-                raise RuntimeError(
-                    "Apple Music 的正常退出请求已经返回，但进程仍未退出，且未发现可安全处理的云端上传提示；"
-                    f"不会强制结束 Music。详情：{detail or exc}"
-                ) from exc
-            return "exited"
-
-        if time.monotonic() >= deadline:
-            _stop_music_quit_request(process)
-            if not _music_process_running():
-                return "exited"
-            raise RuntimeError(
-                f"Apple Music 在 {MUSIC_APP_QUIT_TIMEOUT_SECONDS} 秒内没有完成正常退出，"
-                "且未识别到可安全点击的云端上传提示；Music 保持运行，后续批次暂停。"
-            )
-        time.sleep(1)
+    _wait_for_music_process(False, MUSIC_APP_QUIT_TIMEOUT_SECONDS, "退出 Music.app")
 
 
 def restart_apple_music_after_batch() -> None:
-    """Quit only after Music itself no longer warns that cloud uploads would be canceled."""
+    """Quit Music only after every library track has shown a stable cloud-idle state."""
     if not _music_process_running():
         logging.info("当前批次结束时 Apple Music 已不在运行，无需退出。")
         return
 
-    # Do this before sending 'quit': if UI scripting is not authorized, never open
-    # an upload-cancel confirmation that the automation cannot safely dismiss.
-    verify_music_ui_scripting_access()
-
-    while True:
-        result = request_music_quit_once()
-        if result == "exited":
-            _wait_for_music_process(False, MUSIC_APP_QUIT_TIMEOUT_SECONDS, "退出 Music.app")
-            logging.info("Apple Music 已正常退出；本批次结束。下一批开始前会重新启动。")
-            return
-        if result != "cloud-upload-pending":
-            raise RuntimeError(f"Apple Music 退出检查返回未知结果：{result!r}")
-
-        logging.warning(
-            "Apple Music 明确提示仍有云端音乐资料库上传任务；已自动选择“不退出”，"
-            "Music 将保持运行。本批已确认音轨不会重复导入；等待 %s 秒后重新检查，"
-            "直到 Music 不再显示该提示并能正常退出。",
-            MUSIC_CLOUD_UPLOAD_QUIT_RETRY_DELAY_SECONDS,
-        )
-        time.sleep(MUSIC_CLOUD_UPLOAD_QUIT_RETRY_DELAY_SECONDS)
+    # The full-library Music dictionary scan is read-only and needs no Accessibility
+    # permission. Any pending, unknown, unrecognized, or unreadable status blocks quit.
+    wait_for_music_cloud_library_idle()
+    quit_apple_music_normally()
+    logging.info("Apple Music 全库云端状态已稳定空闲，现已正常退出；可以开始下一批。")
 
 
 def batch_track_confirmed_and_released(path: Path, manifest: dict[str, Any]) -> bool:
@@ -9367,13 +9588,13 @@ def import_and_release_upload_batches(
     max_tracks: int = UPLOAD_BATCH_MAX_TRACKS,
     max_bytes: int = UPLOAD_BATCH_MAX_BYTES,
 ) -> tuple[int, bool]:
-    """Import, confirm and release one small batch before allowing the next batch."""
+    """Import a small batch and never release/advance an unconfirmed track."""
     remaining = list(files)
     batch_number = 0
     while remaining:
         batch = select_upload_batch(remaining, max_tracks=max_tracks, max_bytes=max_bytes)
         if not batch:
-            raise RuntimeError("Apple Music 小批次选择结果为空，但仍有待处理音轨；停止以防空转。")
+            raise RuntimeError("Apple Music 小批次选择结果为空，但仍有待处理音轨；保留现场并交由常驻监督器重试。")
         batch_number += 1
         batch_bytes = sum(path.stat().st_size for path in batch)
         oversized_single = len(batch) == 1 and batch_bytes > max_bytes
@@ -9390,25 +9611,29 @@ def import_and_release_upload_batches(
         import_files_into_music(batch, manifest, state)
         wait_until_uploaded_and_release(state, asmrone)
         manifest = music_manifest(state)
-        # A timeout/manual-review/error result is not batch completion. Close Music
-        # normally, preserve all uncertain files, and do not start a later batch.
+
         unresolved = [
             path for path in batch
             if not batch_track_confirmed_and_released(path, manifest)
         ]
-        restart_apple_music_after_batch()
         if unresolved:
             logging.error(
-                "Apple Music 小批次 %s 尚有 %s 首未能同时确认 Uploaded/Matched 并释放本地文件；"
-                "已停止后续批次。未确认曲目、Music 记录和 Marked 项均保留：%s",
+                "Apple Music 小批次 %s 仍有 %s 首未同时确认 Uploaded/Matched 并安全释放：%s。"
+                "本批次保持原状，Music 不退出、不开始下一批；由常驻主循环继续核验。",
                 batch_number, len(unresolved), [path.name for path in unresolved[:10]],
             )
             return batch_number, False
+
+        # Only quit Music after every track in this exact batch is confirmed and
+        # locally released. A full-library idle scan is an additional gate, never
+        # a substitute for the per-batch PID confirmation above.
+        restart_apple_music_after_batch()
         remaining = [
             path for path in remaining
             if not batch_track_confirmed_and_released(path, manifest)
         ]
-    logging.info("当前可导入音轨均已确认上传并释放；Apple Music 已在本批结束后退出。")
+
+    logging.info("当前可导入音轨均已确认 Uploaded/Matched 并完成本地释放。")
     return batch_number, True
 
 
@@ -9449,26 +9674,23 @@ def batch_main() -> int:
             logging.info("账号校验通过；开始%s批量标记。", "实际" if args.apply else "预览")
             return mark_all_rated_as_listened(api_base, token, apply=args.apply)
 
-        if not args.dry_run:
-            ensure_staging_ratio_config()
         asmr, asmrone, aria2c = commands()
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
             fail("找不到 ffmpeg 或 ffprobe；请先 brew install ffmpeg。")
         TARGET_EXPECTED.mkdir(parents=True, exist_ok=True)
         manager_cfg = read_toml(MANAGER_CONFIG)
-        wait_for_legacy_staging_aria2_tasks(
-            manager_cfg, LEGACY_STAGING_PATHS, STAGING_EXPECTED
-        )
-        migrate_staging_directory(LEGACY_STAGING_PATHS, STAGING_EXPECTED)
+        if not args.dry_run:
+            wait_for_legacy_staging_aria2_tasks(manager_cfg, LEGACY_STAGING_PATHS)
+            migrate_legacy_staging_workdirs(LEGACY_STAGING_PATHS, TARGET_EXPECTED)
         sync_manager_download_path(
-            MANAGER_CONFIG, STAGING_EXPECTED, LEGACY_STAGING_PATHS
+            MANAGER_CONFIG, TARGET_EXPECTED, LEGACY_STAGING_PATHS
         )
         manager_cfg = read_toml(MANAGER_CONFIG)
         asmrone_cfg = read_toml(ASMRONE_CONFIG)
         download_path = expand_path(str(manager_cfg.get("download_path", "")))
         storage_path = expand_path(str(manager_cfg.get("storage_path", "")))
-        if download_path != STAGING_EXPECTED.resolve():
-            fail(f"ASMRManager download_path 必须设置为 {STAGING_EXPECTED}，当前为 {download_path}")
+        if download_path != TARGET_EXPECTED.resolve():
+            fail(f"ASMRManager download_path 必须设置为 {TARGET_EXPECTED}，当前为 {download_path}")
         if storage_path != TARGET_EXPECTED.resolve():
             fail(f"ASMRManager storage_path 必须设置为 {TARGET_EXPECTED}，当前为 {storage_path}")
         if str(manager_cfg.get("download_method", "")).lower() != "aria2":
@@ -9480,7 +9702,6 @@ def batch_main() -> int:
         username = ensure_asmrone_login(asmrone, manager_cfg)
         api_base = get_api_base(asmrone_cfg)
         read_bearer_token(username, api_base)
-        STAGING_EXPECTED.mkdir(parents=True, exist_ok=True)
         state = load_state()
         manifest = music_manifest(state)
 
@@ -9567,9 +9788,9 @@ def batch_main() -> int:
         while True:
             metadata, items = playlist_snapshot(asmrone)
             logging.info(
-                "当前 Marked 队列：%s 部作品；共享容量上限：%s GB（%s bytes）；暂存占比 %.0f%%（%s bytes）。",
-                len(items), USER_CONFIG.CAPACITY_LIMIT_GB, LIMIT_BYTES,
-                STAGING_LIMIT_RATIO * 100, STAGING_LIMIT_BYTES,
+                "当前 Marked 队列：%s 部作品；RJ 正式文件与逐作品转换临时文件共用 %s GB 总容量；"
+                "不设独立临时区容量上限。",
+                len(items), USER_CONFIG.CAPACITY_LIMIT_GB,
             )
             if not items:
                 # Queue is empty: still import any pre-existing files not yet registered.
@@ -9589,6 +9810,20 @@ def batch_main() -> int:
             processable_items = filter_processable_items(
                 items, deferred_ids, download_skipped_this_run | capacity_skipped_this_run
             )
+            recoverable_first = ready_staged_work_items(
+                processable_items, state, STAGING_EXPECTED,
+                allow_conversion=True, target=TARGET_EXPECTED,
+            )
+            if recoverable_first:
+                recoverable_ids = {get_work_id(row) for row in recoverable_first}
+                processable_items = recoverable_first + [
+                    row for row in processable_items
+                    if get_work_id(row) not in recoverable_ids
+                ]
+                logging.info(
+                    "优先恢复 %s 部已有 RJ 下载/转换任务；先处理本地音轨，再启动新下载。",
+                    len(recoverable_first),
+                )
             if not processable_items:
                 leftover_files = list_local_audio_files(manifest, state)
                 if leftover_files:
@@ -9660,11 +9895,8 @@ def batch_main() -> int:
                     # space now. Do not start/continue another work before draining them.
                     max_items = []
                     logging.warning(
-                        "存储保护已触发：暂存=%.3f/%.3f GB，"
-                        "共享占用=%.3f/%.3f GB，物理可用=%.3f GB（最低保留 %.3f GB）。"
+                        "存储保护已触发：RJ 共享占用=%.3f/%.3f GB，物理可用=%.3f GB（最低保留 %.3f GB）。"
                         "正式目录已有 %s 首可导入音轨；本轮先只导入并释放现有音轨，不再下载。",
-                        staged_bytes / 1_000_000_000,
-                        STAGING_LIMIT_BYTES / 1_000_000_000,
                         shared_used_bytes / 1_000_000_000,
                         LIMIT_BYTES / 1_000_000_000,
                         physical_free_bytes / 1_000_000_000,
@@ -9673,21 +9905,20 @@ def batch_main() -> int:
                     )
                 else:
                     # Under pressure, only resume/promote works with an existing
-                    # staging directory. Never start a new work; an active work may
-                    # finish while the physical disk reserve remains safe.
+                    # formal work folder (or recoverable legacy staging directory).
+                    # Never start a new work; an active track may finish while the
+                    # physical disk reserve remains safe.
                     max_items = ready_staged_work_items(
                         processable_items,
                         state,
                         STAGING_EXPECTED,
                         allow_conversion=physical_free_bytes >= MIN_FREE_DISK_BYTES,
+                        target=TARGET_EXPECTED,
                     )
                     if max_items:
                         logging.warning(
-                            "存储保护已触发：暂存=%.3f/%.3f GB，共享占用=%.3f/%.3f GB，物理可用=%.3f GB。"
-                            "正式目录没有可先导入的音轨；本轮只恢复 %s 部已有安全暂存作品，"
-                            "不开始新作品；只恢复已有暂存目录中的任务。",
-                            staged_bytes / 1_000_000_000,
-                            STAGING_LIMIT_BYTES / 1_000_000_000,
+                            "存储保护已触发：RJ 共享占用=%.3f/%.3f GB，物理可用=%.3f GB。"
+                            "本轮只恢复 %s 部已有 RJ 下载/转换任务，不启动新作品。",
                             shared_used_bytes / 1_000_000_000,
                             LIMIT_BYTES / 1_000_000_000,
                             physical_free_bytes / 1_000_000_000,
@@ -9695,11 +9926,8 @@ def batch_main() -> int:
                         )
                     else:
                         logging.error(
-                            "存储保护暂停：暂存=%.3f/%.3f GB，共享占用=%.3f/%.3f GB，物理可用=%.3f GB。"
-                            "没有可安全恢复的暂存作品，也没有可先上传释放的正式音轨；"
-                            "保留所有文件与状态，不再下载。",
-                            staged_bytes / 1_000_000_000,
-                            STAGING_LIMIT_BYTES / 1_000_000_000,
+                            "存储保护暂停：RJ 共享占用=%.3f/%.3f GB，物理可用=%.3f GB。"
+                            "没有可恢复的 RJ 下载/转换任务，也没有可先上传释放的正式音轨；保留所有文件与状态。",
                             shared_used_bytes / 1_000_000_000,
                             LIMIT_BYTES / 1_000_000_000,
                             physical_free_bytes / 1_000_000_000,
@@ -9746,10 +9974,10 @@ def batch_main() -> int:
                     rec = get_phase(state, work_id)
                     if storage_pressure_mode:
                         source_ref = str(rec.get("source_ref") or source_reference(item, work_id))
-                        if not (STAGING_EXPECTED / source_ref).is_dir():
+                        if not work_has_recoverable_assets(TARGET_EXPECTED / source_ref) and not work_has_recoverable_assets(STAGING_EXPECTED / source_ref):
                             logging.info(
-                                "容量背压期间跳过尚无现成暂存目录的作品 %s；"
-                                "继续检查后续作品是否有可恢复的单首暂存音轨。",
+                                "容量背压期间跳过尚无正式下载目录的作品 %s；"
+                                "继续检查后续已有正式音轨或旧暂存单首任务。",
                                 source_ref,
                             )
                             continue
@@ -9762,17 +9990,14 @@ def batch_main() -> int:
                         ):
                             storage_pressure_mode = True
                             logging.warning(
-                                "开始下一部作品前触发存储背压：暂存=%.3f/%.3f GB，"
-                                "共享占用=%.3f/%.3f GB，物理可用=%.3f GB；"
-                                "不启动新作品；仅继续排查后续已有暂存目录。",
-                                current_staged_bytes / 1_000_000_000,
-                                STAGING_LIMIT_BYTES / 1_000_000_000,
+                                "开始下一首/下一部作品前触发存储保护：RJ 共享占用=%.3f/%.3f GB，物理可用=%.3f GB；"
+                                "不启动新的网络下载；先继续恢复已有 RJ 下载/转换任务。",
                                 current_shared_bytes / 1_000_000_000,
                                 LIMIT_BYTES / 1_000_000_000,
                                 current_free_bytes / 1_000_000_000,
                             )
                             source_ref = str(rec.get("source_ref") or source_reference(item, work_id))
-                            if not (STAGING_EXPECTED / source_ref).is_dir():
+                            if not work_has_recoverable_assets(TARGET_EXPECTED / source_ref) and not work_has_recoverable_assets(STAGING_EXPECTED / source_ref):
                                 continue
                     if rec.get("phase") == "removed":
                         raise RuntimeError(
@@ -9810,8 +10035,8 @@ def batch_main() -> int:
                         capacity_skipped_this_run.add(work_id)
                         storage_pressure_mode = True
                         logging.warning(
-                            "作品 %s 的下一首尚未开始，已按单首容量背压暂缓；"
-                            "本轮继续检查后续已有暂存目录，不再下载新音轨。原因：%s",
+                            "作品 %s 的下一首尚未开始，已按临时转换空间/共享容量背压暂缓；"
+                            "本轮继续检查后续已有正式下载目录或旧暂存任务，不再创建新下载。原因：%s",
                             work_id, exc,
                         )
                         continue
@@ -9861,7 +10086,7 @@ def batch_main() -> int:
                         rec["manual_review_at"] = int(time.time())
                         save_state(state)
                         logging.error(
-                            "作品 %s 的单条源音频无法被 FFmpeg 识别，已隔离本作品并保留完整暂存目录及 Marked 项；"
+                            "作品 %s 的单条源音频无法被 FFmpeg 识别，已隔离本作品并保留正式原始音轨及 Marked 项；"
                             "不会删除损坏文件，也不会中断其他作品。原因：%s",
                             work_id, detail[-1500:],
                         )
@@ -9899,8 +10124,8 @@ def batch_main() -> int:
             if not files:
                 if storage_pressure_mode:
                     logging.warning(
-                        "磁盘/暂存区保护安全暂停：当前没有可导入的正式音轨，"
-                        "也没有可直接移入正式目录的已转换暂存作品；所有 WAV/M4A、部分下载和 .aria2 文件均保留，"
+                        "磁盘/临时转换区保护安全暂停：当前没有可导入的正式成品，"
+                        "也没有可继续处理的已下载音轨；所有原始音频、临时转换文件、部分下载和 .aria2 控制文件均保留，"
                         "本轮不再发起新下载。"
                     )
                     return 0
@@ -9908,8 +10133,8 @@ def batch_main() -> int:
                     if disk_space_deferred_id is not None:
                         fail(
                             f"作品 {disk_space_deferred_id} 的转换临时空间仍不足，但正式目录没有可先上传并释放的 M4A/MP3。"
-                            "作品暂存目录和原始音轨已保留；请先在磁盘上释放空间，再重新运行。"
-                            "脚本会从现有暂存目录续接，不会重新下载该作品。"
+                            "正式下载目录中的原始音轨已保留；请先在磁盘上释放空间，再重新运行。"
+                            "脚本会从现有正式作品目录续接，不会重新下载该作品。"
                         )
                     if capacity_skipped_this_run:
                         logging.warning(
@@ -10009,5 +10234,70 @@ def batch_main() -> int:
             pass
 
 
+def run_continuous_supervisor(
+    *,
+    run_once=None,
+    sleep_fn=None,
+    max_cycles: int | None = None,
+) -> int:
+    """Keep normal automation alive; restart every returned/failed cycle from saved state.
+
+    max_cycles and injected callbacks exist only to make the supervisor unit-testable.
+    KeyboardInterrupt remains an intentional user-controlled exit.
+    """
+    runner = run_once or batch_main
+    sleeper = sleep_fn or time.sleep
+    cycle = 0
+    failure_streak = 0
+
+    while max_cycles is None or cycle < max_cycles:
+        cycle += 1
+        _MANUAL_REVIEW_PROBED_PATHS.clear()
+        _MANUAL_REVIEW_WORK_IDS.clear()
+        try:
+            result = int(runner())
+        except KeyboardInterrupt:
+            logging.warning("收到用户主动中断；按用户操作退出常驻自动化。")
+            return 130
+        except Exception:
+            result = 1
+            logging.exception(
+                "自动化本轮发生未处理异常；状态和文件保持持久化，常驻监督器将自动重新启动本轮。"
+            )
+
+        if result == 0:
+            failure_streak = 0
+            delay = AUTOMATION_SUPERVISOR_IDLE_POLL_SECONDS
+            reason = "本轮返回；刷新 Marked 与本地恢复队列"
+        else:
+            failure_streak += 1
+            delay = min(
+                AUTOMATION_SUPERVISOR_RETRY_MAX_SECONDS,
+                AUTOMATION_SUPERVISOR_RETRY_BASE_SECONDS
+                * (2 ** min(failure_streak - 1, 5)),
+            )
+            reason = f"本轮异常结束（退出码 {result}）；保留状态并自动重试"
+
+        if max_cycles is not None and cycle >= max_cycles:
+            return result
+
+        logging.warning(
+            "常驻运行保障：%s；%s 秒后自动开始下一轮。"
+            "常规运行不会因队列暂时为空、单批未完成或可恢复异常而退出。",
+            reason, delay,
+        )
+        sleeper(delay)
+
+    return 0
+
+
+def main() -> int:
+    # Explicit command-line maintenance/debug modes keep their one-shot semantics.
+    # The normal launcher supplies no arguments and therefore uses the supervisor.
+    if len(sys.argv) > 1:
+        return batch_main()
+    return run_continuous_supervisor()
+
+
 if __name__ == "__main__":
-    raise SystemExit(batch_main())
+    raise SystemExit(main())

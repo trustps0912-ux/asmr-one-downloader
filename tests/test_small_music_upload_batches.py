@@ -130,7 +130,7 @@ class SmallMusicUploadBatchTests(unittest.TestCase):
         ensure.assert_called_once_with(relaunch=True, max_attempts=1)
         self.assertNotIn("music_status_query_error_since_epoch", state)
 
-    def test_cloud_status_query_stops_after_five_music_recovery_attempts(self):
+    def test_cloud_status_query_keeps_recovering_beyond_five_attempts(self):
         pending = self.make_file("pending.m4a", 5)
         pending_key = str(pending.resolve())
         state = {
@@ -143,22 +143,23 @@ class SmallMusicUploadBatchTests(unittest.TestCase):
                 }
             },
         }
+        expected = {"PID-PENDING": "unknown"}
         with (
             patch.object(
                 app,
                 "query_cloud_statuses",
-                side_effect=[RuntimeError("AppleScript query failed")] * 6,
+                side_effect=[RuntimeError("AppleScript query failed")] * 7 + [expected],
             ) as query,
             patch.object(app, "ensure_apple_music_running") as ensure,
             patch.object(app, "atomic_write_json"),
             patch.object(app, "save_state"),
             patch.object(app.time, "sleep"),
         ):
-            with self.assertRaisesRegex(RuntimeError, "连续 5 次"):
-                app.query_cloud_statuses_with_recovery(["PID-PENDING"], state)
+            result = app.query_cloud_statuses_with_recovery(["PID-PENDING"], state)
 
-        self.assertEqual(query.call_count, 6)
-        self.assertEqual(ensure.call_count, 5)
+        self.assertEqual(result, expected)
+        self.assertEqual(query.call_count, 8)
+        self.assertEqual(ensure.call_count, 7)
         self.assertEqual(
             ensure.call_args,
             unittest.mock.call(relaunch=True, max_attempts=1),
@@ -289,71 +290,6 @@ class SmallMusicUploadBatchTests(unittest.TestCase):
                 app.batch_track_confirmed_and_released(original, retry_manifest)
             )
 
-    def test_music_restart_uses_normal_quit_and_open_without_force_kill(self):
-        results = [
-            subprocess.CompletedProcess(
-                ["osascript"], 0, "Library" + chr(9) + "128" + chr(10), ""
-            ),
-        ]
-        with (
-            patch.object(app, "_music_process_running", return_value=True),
-            patch.object(app, "verify_music_ui_scripting_access") as access_check,
-            patch.object(app, "request_music_quit_once", return_value="exited") as quit_request,
-            patch.object(app, "_wait_for_music_process") as wait_for_exit,
-            patch.object(app.subprocess, "run", side_effect=results) as run,
-            patch.object(app.time, "sleep"),
-        ):
-            app.restart_apple_music_after_batch()
-            app.ensure_apple_music_running()
-
-        access_check.assert_called_once_with()
-        quit_request.assert_called_once_with()
-        wait_for_exit.assert_called_once_with(
-            False, app.MUSIC_APP_QUIT_TIMEOUT_SECONDS, "退出 Music.app"
-        )
-        commands = [entry.args[0] for entry in run.call_args_list]
-        self.assertIn(
-            ["/usr/bin/osascript", "-e", app.MUSIC_APP_READINESS_APPLESCRIPT],
-            commands,
-        )
-        self.assertFalse(any(command[0].endswith("/kill") for command in commands))
-        self.assertFalse(any("killall" in command for command in commands))
-
-    def test_music_quit_request_clicks_only_the_detected_safe_upload_button(self):
-        class FakeProcess:
-            returncode = 0
-
-            def poll(self):
-                return None
-
-            def communicate(self, timeout=None):
-                return ("", "")
-
-            def terminate(self):
-                raise AssertionError("A handled cloud warning must not terminate Music or its request")
-
-        fake_process = FakeProcess()
-        with (
-            patch.object(app.subprocess, "Popen", return_value=fake_process) as popen,
-            patch.object(
-                app,
-                "dismiss_music_cloud_upload_quit_dialog",
-                return_value="dismissed-cloud-upload-warning",
-            ) as detect,
-            patch.object(app, "_music_process_running", return_value=True),
-        ):
-            result = app.request_music_quit_once()
-
-        self.assertEqual(result, "cloud-upload-pending")
-        popen.assert_called_once_with(
-            ["/usr/bin/osascript", "-e", 'tell application "Music" to quit'],
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        detect.assert_called_once_with()
-
-
     def test_music_readiness_retries_until_library_responds(self):
         results = [
             subprocess.CompletedProcess(["pgrep"], 0, "123\n", ""),
@@ -440,7 +376,7 @@ class SmallMusicUploadBatchTests(unittest.TestCase):
         self.assertFalse(all_confirmed)
         self.assertEqual(import_sizes, [2])
         ensure.assert_called_once()
-        restart.assert_called_once()
+        restart.assert_not_called()
         self.assertTrue(files[0].exists())
         self.assertFalse(files[1].exists())
         self.assertTrue(files[2].exists())
@@ -448,69 +384,17 @@ class SmallMusicUploadBatchTests(unittest.TestCase):
     def test_failed_normal_quit_aborts_without_forcing_process_termination(self):
         with (
             patch.object(app, "_music_process_running", return_value=True),
-            patch.object(app, "verify_music_ui_scripting_access"),
+            patch.object(app, "wait_for_music_cloud_library_idle") as idle_check,
             patch.object(
                 app,
-                "request_music_quit_once",
+                "quit_apple_music_normally",
                 side_effect=RuntimeError("Music is busy；不会强制结束"),
-            ) as request,
+            ) as quit_request,
         ):
             with self.assertRaisesRegex(RuntimeError, "不会强制结束"):
                 app.restart_apple_music_after_batch()
-        request.assert_called_once_with()
-
-    def test_music_quit_waits_while_cloud_upload_warning_is_dismissed(self):
-        with (
-            patch.object(app, "_music_process_running", return_value=True),
-            patch.object(app, "verify_music_ui_scripting_access") as access_check,
-            patch.object(app, "_wait_for_music_process") as wait_for_exit,
-            patch.object(
-                app,
-                "request_music_quit_once",
-                side_effect=["cloud-upload-pending", "exited"],
-            ) as request,
-            patch.object(app.time, "sleep") as sleep,
-        ):
-            app.restart_apple_music_after_batch()
-
-        access_check.assert_called_once_with()
-        wait_for_exit.assert_called_once_with(
-            False, app.MUSIC_APP_QUIT_TIMEOUT_SECONDS, "退出 Music.app"
-        )
-        self.assertEqual(request.call_count, 2)
-        sleep.assert_called_once_with(
-            app.MUSIC_CLOUD_UPLOAD_QUIT_RETRY_DELAY_SECONDS
-        )
-
-    def test_music_quit_does_not_start_without_accessibility_permission(self):
-        with (
-            patch.object(app, "_music_process_running", return_value=True),
-            patch.object(
-                app,
-                "verify_music_ui_scripting_access",
-                side_effect=RuntimeError("assistive access denied"),
-            ),
-            patch.object(app, "request_music_quit_once") as request,
-        ):
-            with self.assertRaisesRegex(RuntimeError, "assistive access denied"):
-                app.restart_apple_music_after_batch()
-        request.assert_not_called()
-
-    def test_music_cloud_upload_alert_script_only_clicks_safe_button(self):
-        script = app.MUSIC_CLOUD_UPLOAD_QUIT_DIALOG_APPLESCRIPT
-        self.assertIn("云端音乐资料库", script)
-        self.assertIn("上传", script)
-        self.assertIn("取消", script)
-        self.assertIn('elementName is "不退出"', script)
-        self.assertIn('elementName is "Don\'t Quit"', script)
-        self.assertIn("click safeButton", script)
-        self.assertNotIn('elementName is "退出"', script)
-
-    def test_music_ui_access_probe_rejects_unexpected_response(self):
-        with patch.object(app, "_run_music_ui_script", return_value="permission-missing"):
-            with self.assertRaisesRegex(RuntimeError, "不会请求退出 Music"):
-                app.verify_music_ui_scripting_access()
-
+        idle_check.assert_called_once_with()
+        quit_request.assert_called_once_with()
 
     def test_upload_batch_does_not_expand_beyond_the_requested_track_set(self):
         requested = self.make_file("requested.m4a", 5)
@@ -552,6 +436,203 @@ class SmallMusicUploadBatchTests(unittest.TestCase):
         self.assertEqual(imported, [requested])
         self.assertFalse(requested.exists())
         self.assertTrue(unrelated.exists())
+
+
+    def test_music_cloud_library_activity_script_scans_every_track_without_ui_automation(self):
+        script = app.MUSIC_CLOUD_LIBRARY_ACTIVITY_APPLESCRIPT
+        self.assertIn("every file track of library playlist 1", script)
+        self.assertIn("set batchSize to 100", script)
+        self.assertIn("cloud status of batchTracks", script)
+        self.assertIn("if errorNumber is -1728 then", script)
+        self.assertIn("cloud status of (item trackIndex of libraryTracks)", script)
+        self.assertIn("not uploaded", script)
+        self.assertIn("unknown", script)
+        self.assertIn("converting", script)
+        self.assertNotIn("System Events", script)
+        self.assertNotIn("click ", script)
+
+    def test_music_library_cloud_activity_parses_complete_snapshot(self):
+        result = subprocess.CompletedProcess(
+            ["osascript"], 0, "24447\t24447\t0\t0\t0\tfalse\n", ""
+        )
+        with patch.object(app.subprocess, "run", return_value=result) as run:
+            activity = app.query_music_library_cloud_activity()
+
+        self.assertEqual(
+            activity,
+            {
+                "file_track_count": 24447,
+                "cloud_status_count": 24447,
+                "unknown_count": 0,
+                "not_uploaded_count": 0,
+                "unrecognized_count": 0,
+                "converting": False,
+            },
+        )
+        self.assertEqual(
+            run.call_args.args[0],
+            ["/usr/bin/osascript", "-e", app.MUSIC_CLOUD_LIBRARY_ACTIVITY_APPLESCRIPT],
+        )
+
+    def test_music_library_cloud_activity_rejects_incomplete_snapshot(self):
+        result = subprocess.CompletedProcess(
+            ["osascript"], 0, "24447\t24446\t0\t0\t0\tfalse\n", ""
+        )
+        with patch.object(app.subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(RuntimeError, "数量不一致"):
+                app.query_music_library_cloud_activity()
+
+    def test_music_cloud_idle_requires_three_consecutive_clean_full_library_scans(self):
+        samples = [
+            {"file_track_count": 100, "unknown_count": 0, "not_uploaded_count": 0,
+             "unrecognized_count": 0, "converting": False},
+            {"file_track_count": 100, "unknown_count": 0, "not_uploaded_count": 0,
+             "unrecognized_count": 0, "converting": False},
+            {"file_track_count": 100, "unknown_count": 1, "not_uploaded_count": 0,
+             "unrecognized_count": 0, "converting": False},
+            {"file_track_count": 100, "unknown_count": 0, "not_uploaded_count": 0,
+             "unrecognized_count": 0, "converting": False},
+            {"file_track_count": 100, "unknown_count": 0, "not_uploaded_count": 0,
+             "unrecognized_count": 0, "converting": False},
+            {"file_track_count": 100, "unknown_count": 0, "not_uploaded_count": 0,
+             "unrecognized_count": 0, "converting": False},
+        ]
+        with (
+            patch.object(app, "query_music_library_cloud_activity", side_effect=samples) as query,
+            patch.object(app.time, "sleep") as sleep,
+        ):
+            app.wait_for_music_cloud_library_idle()
+
+        self.assertEqual(query.call_count, 6)
+        self.assertEqual(
+            [call.args[0] for call in sleep.call_args_list],
+            [app.MUSIC_CLOUD_IDLE_POLL_SECONDS] * 5,
+        )
+
+    def test_music_cloud_idle_resets_quiet_window_when_library_changes(self):
+        samples = [
+            {"file_track_count": 10, "unknown_count": 0, "not_uploaded_count": 0,
+             "unrecognized_count": 0, "converting": False},
+            {"file_track_count": 11, "unknown_count": 0, "not_uploaded_count": 0,
+             "unrecognized_count": 0, "converting": False},
+            {"file_track_count": 11, "unknown_count": 0, "not_uploaded_count": 0,
+             "unrecognized_count": 0, "converting": False},
+            {"file_track_count": 11, "unknown_count": 0, "not_uploaded_count": 0,
+             "unrecognized_count": 0, "converting": False},
+        ]
+        with (
+            patch.object(app, "query_music_library_cloud_activity", side_effect=samples) as query,
+            patch.object(app.time, "sleep"),
+        ):
+            app.wait_for_music_cloud_library_idle()
+
+        self.assertEqual(query.call_count, 4)
+
+    def test_music_cloud_idle_blocks_on_unuploaded_unknown_or_converting(self):
+        for field in ("unknown_count", "not_uploaded_count", "unrecognized_count"):
+            sample = {
+                "file_track_count": 10,
+                "unknown_count": 0,
+                "not_uploaded_count": 0,
+                "unrecognized_count": 0,
+                "converting": False,
+            }
+            sample[field] = 1
+            with self.subTest(field=field):
+                with (
+                    patch.object(
+                        app,
+                        "query_music_library_cloud_activity",
+                        side_effect=[sample] + [
+                            {"file_track_count": 10, "unknown_count": 0,
+                             "not_uploaded_count": 0, "unrecognized_count": 0,
+                             "converting": False}
+                        ] * (app.MUSIC_CLOUD_IDLE_REQUIRED_SAMPLES),
+                    ) as query,
+                    patch.object(app.time, "sleep"),
+                ):
+                    app.wait_for_music_cloud_library_idle()
+                self.assertGreaterEqual(query.call_count, app.MUSIC_CLOUD_IDLE_REQUIRED_SAMPLES + 1)
+
+        converting_sample = {
+            "file_track_count": 10,
+            "unknown_count": 0,
+            "not_uploaded_count": 0,
+            "unrecognized_count": 0,
+            "converting": True,
+        }
+        with (
+            patch.object(
+                app,
+                "query_music_library_cloud_activity",
+                side_effect=[converting_sample] + [
+                    {"file_track_count": 10, "unknown_count": 0,
+                     "not_uploaded_count": 0, "unrecognized_count": 0,
+                     "converting": False}
+                ] * app.MUSIC_CLOUD_IDLE_REQUIRED_SAMPLES,
+            ) as query,
+            patch.object(app.time, "sleep"),
+        ):
+            app.wait_for_music_cloud_library_idle()
+        self.assertGreaterEqual(query.call_count, app.MUSIC_CLOUD_IDLE_REQUIRED_SAMPLES + 1)
+
+    def test_music_restart_does_not_quit_when_full_library_check_fails(self):
+        with (
+            patch.object(app, "_music_process_running", return_value=True),
+            patch.object(
+                app,
+                "wait_for_music_cloud_library_idle",
+                side_effect=RuntimeError("full library status unavailable"),
+            ),
+            patch.object(app, "quit_apple_music_normally") as quit_request,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "full library status unavailable"):
+                app.restart_apple_music_after_batch()
+        quit_request.assert_not_called()
+
+    def test_music_restart_checks_full_library_before_normal_quit(self):
+        with (
+            patch.object(app, "_music_process_running", return_value=True),
+            patch.object(app, "wait_for_music_cloud_library_idle") as idle_check,
+            patch.object(app, "quit_apple_music_normally") as quit_request,
+        ):
+            app.restart_apple_music_after_batch()
+        idle_check.assert_called_once_with()
+        quit_request.assert_called_once_with()
+
+
+    def test_music_quit_uses_only_normal_apple_event_after_idle_gate(self):
+        completed = subprocess.CompletedProcess(
+            ["/usr/bin/osascript"], 0, "", ""
+        )
+        with (
+            patch.object(app.subprocess, "run", return_value=completed) as run,
+            patch.object(app, "_wait_for_music_process") as wait_for_exit,
+        ):
+            app.quit_apple_music_normally()
+
+        run.assert_called_once_with(
+            ["/usr/bin/osascript", "-e", 'tell application "Music" to quit'],
+            text=True,
+            capture_output=True,
+            timeout=app.MUSIC_APP_QUIT_TIMEOUT_SECONDS,
+        )
+        wait_for_exit.assert_called_once_with(
+            False, app.MUSIC_APP_QUIT_TIMEOUT_SECONDS, "退出 Music.app"
+        )
+
+    def test_music_quit_timeout_leaves_music_running_and_does_not_force_kill(self):
+        with (
+            patch.object(
+                app.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(["osascript"], app.MUSIC_APP_QUIT_TIMEOUT_SECONDS),
+            ),
+            patch.object(app, "_music_process_running", return_value=True),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "不会强制结束进程"):
+                app.quit_apple_music_normally()
+
 
 if __name__ == "__main__":
     unittest.main()
